@@ -54,6 +54,7 @@ use buck2_common::cas_digest::TrackedFileDigest;
 use buck2_common::cas_digest::Verdict;
 use buck2_common::cas_digest::file_digest_interner;
 use buck2_common::file_ops::metadata::FileDigest;
+use buck2_common::file_ops::metadata::FileMetadata;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
@@ -64,6 +65,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckDashMap;
+use buck2_hash::BuckMutSet;
 use dupe::Dupe;
 use jiff::Timestamp;
 use tokio::sync::mpsc;
@@ -100,6 +102,7 @@ pub struct FileToInsert {
 pub struct FileToLink {
     pub digest: TrackedFileDigest,
     pub executable: bool,
+    pub read_only: bool,
     /// Must not exist; the directories on the way to it are made as needed.
     pub dest: AbsNormPathBuf,
 }
@@ -380,56 +383,83 @@ impl BlobStore {
         })
     }
 
-    /// A tracked digest the store vouches for, for the content of `digest`, when the content
-    /// can be found: in the store already; in the CAS, asked through the store's presence path,
-    /// which stamps the answer on the digest; or at a tracked path `materializer` holds, out of
-    /// which the store takes it. `None` when it is in none of those. For content a value names
-    /// and nothing holds, one reloaded from disk: what comes back satisfies the invariant of
-    /// design.md for as long as it is held. A CAS that cannot be asked counts as not holding
-    /// the content.
-    pub async fn find(
+    /// Whether the store vouches for the content of every file in `files`. The store looks for
+    /// each content in the store, then in the CAS, then at a tracked path of `materializer`,
+    /// and puts content from a tracked path into the stash. A CAS that can't be asked counts as
+    /// not holding the content. The stash keeps its content for as long as the caller holds the
+    /// digests. The store vouches for content in the CAS only until a refresh finds that the
+    /// CAS no longer has it. A reloaded dep-file entry can have tens of thousands of files. A
+    /// request per file would make a join of that many futures, which costs time quadratic in
+    /// their number once the task has used up its tokio budget. So the store asks the CAS once,
+    /// holds the tracked paths in one request and inserts the files in one call. When a file
+    /// has no tracked path, the store returns `false` before it inserts anything.
+    pub async fn find_all(
         &self,
-        digest: &FileDigest,
-        executable: bool,
+        files: &[FileMetadata],
         materializer: &dyn TrackedPaths,
-    ) -> buck2_error::Result<Option<TrackedFileDigest>> {
-        let tracked = self.interner.intern(digest.dupe(), 0);
-        if self.holds(digest) {
-            return Ok(Some(tracked));
-        }
-        if let Some(refresher) = self.refresh.get() {
-            match refresher.check(vec![tracked.dupe()]).await {
-                Ok(presence) if presence.first().is_some_and(|p| p.is_some()) => {
-                    return Ok(Some(tracked));
+    ) -> buck2_error::Result<bool> {
+        let mut seen = BuckMutSet::default();
+        let mut missing: Vec<(TrackedFileDigest, bool)> = files
+            .iter()
+            .filter(|file| !self.holds(file.digest.data()) && seen.insert(file.digest.data()))
+            .map(|file| (file.digest.dupe(), file.is_executable))
+            .collect();
+        if !missing.is_empty()
+            && let Some(refresher) = self.refresh.get()
+        {
+            let digests = missing.iter().map(|(digest, _)| digest.dupe()).collect();
+            match refresher.check(digests).await {
+                Ok(presence) => {
+                    let mut presence = presence.into_iter();
+                    missing.retain(|_| presence.next().flatten().is_none());
                 }
-                Ok(_) => {}
-                Err(e) => tracing::debug!("The CAS could not be asked for `{digest}`: {e:#}"),
+                Err(e) => {
+                    tracing::debug!(
+                        "The CAS could not be asked about {} digests: {e:#}",
+                        missing.len()
+                    );
+                    // One failed RPC fails the whole check, but the RPCs that succeeded still
+                    // stamped their digests.
+                    missing.retain(|(digest, _)| !self.holds(digest.data()));
+                }
             }
         }
-        let Some((path, lease)) = materializer.hold_file(digest).await? else {
-            return Ok(None);
-        };
-        let inserted = self
-            .insert_files(vec![FileToInsert {
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        let digests: Vec<FileDigest> = missing
+            .iter()
+            .map(|(digest, _)| digest.data().dupe())
+            .collect();
+        let held = materializer.hold_files(&digests).await?;
+        let mut leases = Vec::with_capacity(held.len());
+        let mut inserts = Vec::with_capacity(held.len());
+        for ((digest, executable), held) in missing.into_iter().zip(held) {
+            let Some((path, lease)) = held else {
+                return Ok(false);
+            };
+            leases.push(lease);
+            inserts.push(FileToInsert {
                 path,
-                digest: tracked.dupe(),
+                digest,
                 executable,
                 origin: Origin::BuckOut,
-            }])
-            .await;
-        drop(lease);
+            });
+        }
+        let inserted = self.insert_files(inserts).await;
+        drop(leases);
         match inserted {
-            Ok(()) if self.holds(digest) => Ok(Some(tracked)),
-            Ok(()) => Ok(None),
+            Ok(()) => Ok(digests.iter().all(|digest| self.holds(digest))),
             // A tracked path that cannot be read is the tree's mistake, not the caller's.
             Err(e) => {
                 buck2_core::soft_error_or_panic!(
                     "blob_store_insert_failed",
                     e.context(format!(
-                        "Putting `{digest}` into the store out of a tracked path"
+                        "Putting {} files into the store out of tracked paths",
+                        digests.len()
                     ))
                 );
-                Ok(None)
+                Ok(false)
             }
         }
     }
@@ -611,7 +641,7 @@ impl BlobStore {
         Ok(self.evict_backed_deferred_writes())
     }
 
-    /// Puts each digest's blob at its destination, with the executable bit as asked: out of the
+    /// Puts each digest's blob at its destination, with the mode asked: out of the
     /// stash, a clone of its file where the filesystem has them, else a hardlink when the mode
     /// agrees, else a copy; out of memory, written. One answer per file, `false` where the store
     /// does not hold the blob, which is every answer before `attach_stash`, since the IO runs on
@@ -632,9 +662,16 @@ impl BlobStore {
                         };
                         let digest = file.digest.data();
                         let put = if record.stash_id() == memory.nonces.id {
-                            memory.write(digest, record, file.executable, &file.dest, counters)
+                            memory.write(
+                                digest,
+                                record,
+                                file.executable,
+                                file.read_only,
+                                &file.dest,
+                                counters,
+                            )
                         } else {
-                            stash.link(digest, record, file.executable, &file.dest)
+                            stash.link(digest, record, file.executable, file.read_only, &file.dest)
                         };
                         match put {
                             Ok(true) => {
@@ -875,9 +912,18 @@ fn random_id(odd: bool) -> u32 {
 /// that no directory grows large and so that the store can follow CASd if it changes its mind.
 /// Every insertion writes a file of its own, named by a nonce, so that no two insertions and no
 /// insertion and removal ever touch one name; the mode is in the name because a hardlink shares
-/// it. A file is never modified once written, and nothing reads a name the table does not
-/// record, so a file is in the stash exactly from its record on; a crash before that leaves a
-/// file the next daemon's start discards (`discard_stash`).
+/// it. A file's content is never modified once written, and nothing reads a name the table does
+/// not record, so a file is in the stash exactly from its record on; a crash before that leaves
+/// a file the next daemon's start discards (`discard_stash`).
+///
+/// A file in the stash has mode `0o755` or `0o644`, as its name says, whatever the mode of the
+/// file it was made from. Two actions can write the same content with different modes, and a
+/// file linked out of the stash must get the same mode whichever action inserted the content
+/// first. The stash holds `0o755` and `0o644` rather than the `0o555` and `0o444` of
+/// `buck2.readonly_outputs`, because every tenant of a daemon shares the stash and each tenant
+/// reads `buck2.readonly_outputs` from its own config. Under `buck2.readonly_outputs`, removing
+/// the write bits of a tracked file also removes them from a stash file that shares its inode.
+/// `link` therefore checks the mode of a stash file before it hardlinks the file.
 #[derive(Allocative)]
 struct Stash {
     root: AbsNormPathBuf,
@@ -920,7 +966,16 @@ impl Stash {
             Source::Path {
                 path,
                 origin: Origin::BuckOut,
-            } => fs_util::reflink_or_hardlink_or_copy(&path, &file)? != Linked::Hardlinked,
+            } => {
+                // A hardlink shares the source's mode, so only a source that already has
+                // exactly 0755 or 0644 is hardlinked.
+                if fs_util::has_canonical_mode(&fs_util::metadata(&path)?, executable, false) {
+                    fs_util::reflink_or_hardlink_or_copy(&path, &file)? != Linked::Hardlinked
+                } else {
+                    fs_util::reflink_or_copy(&path, &file)?;
+                    true
+                }
+            }
             Source::Path {
                 path,
                 origin: Origin::Source,
@@ -937,9 +992,11 @@ impl Stash {
                 true
             }
         };
-        // A hardlink is the source's inode, mode included; the other legs made a new file.
+        // A hardlink is the source's inode, which already has the canonical mode. A reflink, a
+        // copy or a write made a new file with the source's mode or with the mode that the
+        // umask leaves.
         if made_a_file {
-            fs_util::set_executable(&file, executable)?;
+            fs_util::set_canonical_mode(&file, executable, false)?;
         }
         Ok(record)
     }
@@ -953,22 +1010,27 @@ impl Stash {
         digest: &FileDigest,
         record: StashRecord,
         executable: bool,
+        read_only: bool,
         dest: &AbsNormPath,
     ) -> buck2_error::Result<bool> {
         let file = self.file(digest, record);
-        if !fs_util::try_exists(&file)? {
+        let Some(metadata) = fs_util::symlink_metadata_if_exists(&file)? else {
             return Ok(false);
-        }
+        };
         if let Some(parent) = dest.parent() {
             fs_util::create_dir_all(parent)?;
         }
-        if record.executable == executable {
-            fs_util::reflink_or_hardlink_or_copy(&file, dest)?;
+        // A hardlink shares the file's mode, which can differ from the mode asked for. The file
+        // can be executable when `dest` is not, or it can lack its write bits, as the doc of
+        // `Stash` explains.
+        if fs_util::has_canonical_mode(&metadata, executable, read_only) {
+            if fs_util::reflink_or_hardlink_or_copy(&file, dest)? == Linked::Hardlinked {
+                return Ok(true);
+            }
         } else {
-            // A clone or a copy has its own mode; a hardlink would share the file's.
             fs_util::reflink_or_copy(&file, dest)?;
-            fs_util::set_executable(dest, executable)?;
         }
+        fs_util::set_canonical_mode(dest, executable, read_only)?;
         Ok(true)
     }
 
@@ -1162,6 +1224,7 @@ impl Memory {
         digest: &FileDigest,
         record: StashRecord,
         executable: bool,
+        read_only: bool,
         dest: &AbsNormPath,
         counters: &Counters,
     ) -> buck2_error::Result<bool> {
@@ -1187,7 +1250,7 @@ impl Memory {
             fs_util::create_dir_all(parent)?;
         }
         fs_util::write(dest, content)?;
-        fs_util::set_executable(dest, executable)?;
+        fs_util::set_canonical_mode(dest, executable, read_only)?;
         if let Some((start, len)) = read {
             counters
                 .packed_read_bytes
@@ -1301,13 +1364,60 @@ mod tests {
         executable: bool,
         dest: &AbsNormPath,
     ) -> buck2_error::Result<bool> {
+        materialize_with_mode(store, digest, executable, false, dest).await
+    }
+
+    async fn materialize_with_mode(
+        store: &BlobStore,
+        digest: &TrackedFileDigest,
+        executable: bool,
+        read_only: bool,
+        dest: &AbsNormPath,
+    ) -> buck2_error::Result<bool> {
         Ok(store
             .materialize(vec![FileToLink {
                 digest: digest.dupe(),
                 executable,
+                read_only,
                 dest: dest.to_owned(),
             }])
             .await?[0])
+    }
+
+    /// Returns the mode as an octal string, so that a failed assertion shows it in the form that
+    /// `chmod` takes.
+    #[cfg(unix)]
+    fn mode_of(path: &AbsNormPath) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs_util::metadata(path).unwrap().permissions().mode();
+        format!("{:o}", mode & 0o7777)
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &AbsNormPath, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs_util::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            mode_of(path),
+            format!("{mode:o}"),
+            "the test can set the mode it needs"
+        );
+    }
+
+    #[cfg(unix)]
+    fn inode_of(path: &AbsNormPath) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs_util::metadata(path).unwrap().ino()
+    }
+
+    #[cfg(unix)]
+    fn stash_file_of(store: &BlobStore, digest: &TrackedFileDigest) -> AbsNormPathBuf {
+        store
+            .stash
+            .get()
+            .unwrap()
+            .stash
+            .file(digest.data(), digest.stash().unwrap())
     }
 
     /// The files in the stash for `digest`.
@@ -1449,6 +1559,141 @@ mod tests {
                 fs_util::metadata(stash.file(digest.data(), digest.stash().unwrap()))?.ino()
             );
         }
+        Ok(())
+    }
+
+    /// An action can write its output with any mode, and Buck records only whether the output
+    /// is executable. Insert an executable output with mode 04755 from buck-out. The stash file
+    /// and a destination linked from it must have exactly 0755, whichever of reflink, hardlink
+    /// and copy the filesystem allows. The output must keep mode 04755.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_setuid_output_enters_and_leaves_the_stash_as_0755() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let src = scratch(temp.path(), "su");
+        fs_util::write(&src, b"setuid")?;
+        set_mode(&src, 0o4755);
+        let digest = table.intern(digest(b"setuid"), 0);
+        store
+            .insert_files(vec![FileToInsert {
+                path: src.clone(),
+                digest: digest.dupe(),
+                executable: true,
+                origin: Origin::BuckOut,
+            }])
+            .await?;
+        assert_eq!(mode_of(&stash_file_of(&store, &digest)), "755");
+        assert_eq!(mode_of(&src), "4755");
+
+        let dest = scratch(temp.path(), "dest");
+        assert!(materialize_one(&store, &digest, true, &dest).await?);
+        assert_eq!(mode_of(&dest), "755");
+        Ok(())
+    }
+
+    /// A tool can leave its output readable only by its owner, and a user can make a source
+    /// file readable only by its owner. Insert a 0600 file as a plain file and a 0700 file as
+    /// an executable, once from buck-out and once from the sources. Each stash file and each
+    /// destination linked from it must have exactly 0644 or 0755.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_owner_only_files_enter_and_leave_the_stash_with_the_canonical_mode()
+    -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        for (name, mode, executable, origin, expected) in [
+            ("out", 0o600, false, Origin::BuckOut, "644"),
+            ("out_exec", 0o700, true, Origin::BuckOut, "755"),
+            ("src", 0o600, false, Origin::Source, "644"),
+            ("src_exec", 0o700, true, Origin::Source, "755"),
+        ] {
+            let src = scratch(temp.path(), name);
+            fs_util::write(&src, name)?;
+            set_mode(&src, mode);
+            let digest = table.intern(self::digest(name.as_bytes()), 0);
+            store
+                .insert_files(vec![FileToInsert {
+                    path: src,
+                    digest: digest.dupe(),
+                    executable,
+                    origin,
+                }])
+                .await?;
+            assert_eq!(
+                mode_of(&stash_file_of(&store, &digest)),
+                expected,
+                "`{name}` in the stash"
+            );
+            let dest = scratch(temp.path(), &format!("{name}.dest"));
+            assert!(materialize_one(&store, &digest, executable, &dest).await?);
+            assert_eq!(mode_of(&dest), expected, "`{name}` linked out");
+        }
+        Ok(())
+    }
+
+    /// A stash file can lose its canonical mode after the insertion. Under
+    /// `buck2.readonly_outputs`, removing the write bits of a tracked file also removes them
+    /// from a stash file that shares its inode. Give an executable's stash file other modes, and
+    /// link it out to a writable destination after each change. Each destination must have
+    /// exactly 0755 and an inode of its own. The stash file must keep the mode it was given.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_stash_file_without_the_mode_asked_for_is_never_hardlinked()
+    -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let digest = table.intern(digest(b"executable"), 0);
+        store
+            .insert_bytes(b"executable".to_vec(), &digest, true)
+            .await?;
+        let file = stash_file_of(&store, &digest);
+        for mode in [0o4755, 0o1755, 0o555, 0o700, 0o775] {
+            set_mode(&file, mode);
+            let dest = scratch(temp.path(), &format!("dest{mode:o}"));
+            assert!(materialize_one(&store, &digest, true, &dest).await?);
+            assert_eq!(
+                mode_of(&dest),
+                "755",
+                "from a stash file with mode {mode:o}"
+            );
+            assert_ne!(inode_of(&dest), inode_of(&file), "from mode {mode:o}");
+            assert_eq!(mode_of(&file), format!("{mode:o}"));
+        }
+        Ok(())
+    }
+
+    /// Under `buck2.readonly_outputs`, the materializer sets `read_only` for every destination.
+    /// Link an executable's stash file out read-only while it has mode 0755. Then change its
+    /// mode to 0555, as removing the write bits of a tracked file that shares its inode does,
+    /// and link it out read-only again. Each destination must have exactly 0555. The 0755 stash
+    /// file does not have the read-only mode, so its destination must have an inode of its own.
+    /// The stash file must keep its write bits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_read_only_destination_gets_the_mode_the_seal_gives() -> buck2_error::Result<()>
+    {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let digest = table.intern(digest(b"sealed later"), 0);
+        store
+            .insert_bytes(b"sealed later".to_vec(), &digest, true)
+            .await?;
+        let file = stash_file_of(&store, &digest);
+        assert_eq!(mode_of(&file), "755");
+
+        let from_writable = scratch(temp.path(), "from_writable");
+        assert!(materialize_with_mode(&store, &digest, true, true, &from_writable).await?);
+        assert_eq!(mode_of(&from_writable), "555");
+        assert_ne!(inode_of(&from_writable), inode_of(&file));
+        assert_eq!(mode_of(&file), "755");
+
+        // Removing the write bits of a tracked file that shares the stash file's inode leaves
+        // the stash file at 0555.
+        set_mode(&file, 0o555);
+        let from_sealed = scratch(temp.path(), "from_sealed");
+        assert!(materialize_with_mode(&store, &digest, true, true, &from_sealed).await?);
+        assert_eq!(mode_of(&from_sealed), "555");
         Ok(())
     }
 
@@ -1843,6 +2088,30 @@ mod tests {
         Ok(())
     }
 
+    /// A file written out of memory has the mode the umask leaves until the store sets it.
+    /// Write one blob out for every combination of executable and read-only. Each
+    /// destination must have exactly 0644, 0755, 0444 or 0555.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bytes_in_memory_are_written_with_the_canonical_mode() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let digest = table.intern(digest(b"written out of memory"), 0);
+        store.insert_in_memory(b"written out of memory", &digest, false)?;
+        for (executable, read_only, expected) in [
+            (false, false, "644"),
+            (true, false, "755"),
+            (false, true, "444"),
+            (true, true, "555"),
+        ] {
+            let dest = scratch(temp.path(), &format!("dest{expected}"));
+            assert!(materialize_with_mode(&store, &digest, executable, read_only, &dest).await?);
+            assert_eq!(mode_of(&dest), expected);
+        }
+        assert_eq!(store.stats().memory_served, 4);
+        Ok(())
+    }
+
     /// One place holds a blob, whichever recorded it first; the other leaves it alone.
     #[tokio::test]
     async fn test_one_place_holds_a_blob() -> buck2_error::Result<()> {
@@ -1946,6 +2215,7 @@ mod tests {
 
     // The refresh side of the walk, with a CAS that answers as the test says.
 
+    #[derive(Clone, Copy)]
     enum Answer {
         Alive(SignedDuration),
         Gone,
@@ -1955,6 +2225,7 @@ mod tests {
     struct StubInner {
         answer: Box<dyn Fn(&FileDigest) -> Answer + Send + Sync>,
         asked: Mutex<Vec<FileDigest>>,
+        checks: AtomicU64,
     }
 
     #[derive(Clone, Dupe)]
@@ -1965,7 +2236,12 @@ mod tests {
             Self(Arc::new(StubInner {
                 answer: Box::new(answer),
                 asked: Mutex::new(Vec::new()),
+                checks: AtomicU64::new(0),
             }))
+        }
+
+        fn checks(&self) -> u64 {
+            self.0.checks.load(Ordering::Relaxed)
         }
 
         fn asked(&self) -> Vec<FileDigest> {
@@ -1987,6 +2263,7 @@ mod tests {
             &self,
             digests: Vec<TrackedFileDigest>,
         ) -> buck2_error::Result<Vec<Presence>> {
+            self.0.checks.fetch_add(1, Ordering::Relaxed);
             self.0
                 .asked
                 .lock()
@@ -2008,39 +2285,65 @@ mod tests {
         }
     }
 
-    /// A tracked path a materializer hands over, held for reading, which the store reads.
-    struct PathOf {
-        path: AbsNormPathBuf,
-        digest: FileDigest,
+    /// A materializer whose tracked paths hold a file of each digest in `paths`. It records
+    /// how many digests each request asks about.
+    struct PathsOf {
+        paths: Vec<(FileDigest, AbsNormPathBuf)>,
+        requests: Mutex<Vec<usize>>,
     }
 
     #[async_trait]
-    impl TrackedPaths for PathOf {
-        async fn hold_file(
+    impl TrackedPaths for PathsOf {
+        async fn hold_files(
             &self,
-            digest: &FileDigest,
-        ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>> {
-            Ok((*digest == self.digest).then(|| (self.path.clone(), ReadLease::noop())))
+            digests: &[FileDigest],
+        ) -> buck2_error::Result<Vec<Option<(AbsNormPathBuf, ReadLease)>>> {
+            self.requests.lock().unwrap().push(digests.len());
+            Ok(digests
+                .iter()
+                .map(|digest| {
+                    self.paths
+                        .iter()
+                        .find(|(d, _)| d == digest)
+                        .map(|(_, path)| (path.clone(), ReadLease::noop()))
+                })
+                .collect())
         }
     }
 
-    /// `find` vouches for content the store has, content the CAS has and content a tracked path
-    /// hands over, in that order, and for nothing else.
-    #[tokio::test]
-    async fn test_find_asks_the_store_then_the_cas_then_the_tracked_paths()
-    -> buck2_error::Result<()> {
-        let temp = ProjectRootTemp::new()?;
-        let (store, _table) = store(temp.path());
-        let in_the_cas = digest(b"blob_store test: find, in the CAS");
-        let on_disk = digest(b"blob_store test: find, on disk");
-        let nowhere = digest(b"blob_store test: find, nowhere");
+    /// Writes a file under the project root for each of `contents`, and returns a materializer
+    /// whose tracked paths are those files.
+    fn paths_of(fs: &ProjectRoot, contents: &[&str]) -> buck2_error::Result<PathsOf> {
+        let mut paths = Vec::new();
+        for (i, content) in contents.iter().enumerate() {
+            let path = scratch(fs, &format!("file{i}"));
+            fs_util::write(&path, content.as_bytes())?;
+            paths.push((digest(content.as_bytes()), path));
+        }
+        Ok(PathsOf {
+            paths,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A non-executable file of `content`, with its digest in the store's table.
+    fn file_of(store: &BlobStore, content: &str) -> FileMetadata {
+        FileMetadata {
+            digest: store.interner.intern(digest(content.as_bytes()), 0),
+            is_executable: false,
+        }
+    }
+
+    /// Gives `store` a CAS that holds `in_the_cas` and answers `otherwise` for every other
+    /// digest.
+    fn cas_holding(store: &BlobStore, in_the_cas: &FileDigest, otherwise: Answer) -> Stub {
         let stub = Stub::new({
             let in_the_cas = in_the_cas.dupe();
             move |asked| {
                 if *asked == in_the_cas {
                     Answer::Alive(SignedDuration::from_hours(4))
                 } else {
-                    Answer::Gone
+                    otherwise
                 }
             }
         });
@@ -2050,40 +2353,150 @@ mod tests {
                 .set(TtlRefresher::new(Arc::new(stub.dupe())))
                 .is_ok()
         );
-        let path = scratch(temp.path(), "on_disk");
-        fs_util::write(&path, b"blob_store test: find, on disk")?;
-        let paths = PathOf {
-            path,
-            digest: on_disk.dupe(),
-        };
+        stub
+    }
 
-        let found = store
-            .find(&in_the_cas, false, &paths)
-            .await?
-            .expect("the CAS has it");
-        assert!(store.holds(&in_the_cas) && found.stash().is_none());
-        let taken = store
-            .find(&on_disk, false, &paths)
-            .await?
-            .expect("a tracked path has it");
-        assert!(taken.stash().is_some());
-        assert!(store.find(&nowhere, false, &paths).await?.is_none());
-        // What the store holds is not asked about again.
-        drop(store.find(&on_disk, false, &paths).await?);
-        drop(store.find(&in_the_cas, false, &paths).await?);
-        let mut asked_once = vec![in_the_cas, on_disk, nowhere];
+    #[tokio::test]
+    async fn test_find_all_asks_the_store_then_the_cas_then_the_tracked_paths()
+    -> buck2_error::Result<()> {
+        // `find_all` looks for content in the store, then in the CAS, then at a tracked path,
+        // and fails for content that is in none of those. Look up three files one at a time:
+        // a file the CAS has, a file a tracked path has and a file that nothing has. Then look
+        // up the first two files again, and check that the store answers without asking the
+        // CAS a second time.
+        let temp = ProjectRootTemp::new()?;
+        let (store, _table) = store(temp.path());
+        let in_the_cas = file_of(&store, "blob_store test: find, in the CAS");
+        let on_disk = file_of(&store, "blob_store test: find, on disk");
+        let nowhere = file_of(&store, "blob_store test: find, nowhere");
+        let stub = cas_holding(&store, in_the_cas.digest.data(), Answer::Gone);
+        let paths = paths_of(temp.path(), &["blob_store test: find, on disk"])?;
+
+        assert!(store.find_all(&[in_the_cas.dupe()], &paths).await?);
+        assert!(store.holds(in_the_cas.digest.data()) && in_the_cas.digest.stash().is_none());
+        assert!(store.find_all(&[on_disk.dupe()], &paths).await?);
+        assert!(on_disk.digest.stash().is_some());
+        assert!(!store.find_all(&[nowhere.dupe()], &paths).await?);
+        assert!(store.find_all(&[on_disk.dupe()], &paths).await?);
+        assert!(store.find_all(&[in_the_cas.dupe()], &paths).await?);
+        let mut asked_once = vec![
+            in_the_cas.digest.data().dupe(),
+            on_disk.digest.data().dupe(),
+            nowhere.digest.data().dupe(),
+        ];
         asked_once.sort();
         assert_eq!(stub.asked(), asked_once);
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_find_all_holds_the_tracked_paths_in_one_request() -> buck2_error::Result<()> {
+        // A reloaded dep-file entry has a file per output, and many outputs can have the same
+        // content. Give the store four files with three distinct contents, one of them in the
+        // store already. `find_all` must request the two other contents from the materializer
+        // in a single request and put them in the stash.
+        let temp = ProjectRootTemp::new()?;
+        let (store, _table) = store(temp.path());
+        let contents = [
+            "blob_store test: find_all, a",
+            "blob_store test: find_all, b",
+            "blob_store test: find_all, held",
+        ];
+        let paths = paths_of(temp.path(), &contents)?;
+        let held: Vec<FileMetadata> = contents
+            .iter()
+            .map(|content| file_of(&store, content))
+            .collect();
+        store
+            .insert_bytes(contents[2].as_bytes().to_vec(), &held[2].digest, false)
+            .await?;
+        let files: Vec<FileMetadata> = [0, 1, 0, 2].iter().map(|&i| held[i].dupe()).collect();
+
+        assert!(store.find_all(&files, &paths).await?);
+        assert!(held.iter().all(|file| file.digest.stash().is_some()));
+        assert_eq!(*paths.requests.lock().unwrap(), vec![2]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_all_asks_the_cas_once_and_the_tracked_paths_for_the_rest()
+    -> buck2_error::Result<()> {
+        // `find_all` asks the CAS about every missing content in one check, and requests only
+        // the contents the CAS doesn't have from the materializer. Give the store three files,
+        // the first only in the CAS and the other two on disk. Check that the CAS got one check
+        // that asked about each content once, that the materializer got one request for the
+        // two files on disk, and that only those two went into the stash.
+        let temp = ProjectRootTemp::new()?;
+        let (store, _table) = store(temp.path());
+        let contents = [
+            "blob_store test: find_all, in the CAS",
+            "blob_store test: find_all, on disk a",
+            "blob_store test: find_all, on disk b",
+        ];
+        let files: Vec<FileMetadata> = contents
+            .iter()
+            .map(|content| file_of(&store, content))
+            .collect();
+        let stub = cas_holding(&store, files[0].digest.data(), Answer::Gone);
+        let paths = paths_of(temp.path(), &contents[1..])?;
+
+        assert!(store.find_all(&files, &paths).await?);
+        let mut asked: Vec<FileDigest> = files.iter().map(|f| f.digest.data().dupe()).collect();
+        asked.sort();
+        assert_eq!(stub.checks(), 1);
+        assert_eq!(stub.asked(), asked);
+        assert_eq!(*paths.requests.lock().unwrap(), vec![2]);
+        assert!(files[0].digest.stash().is_none());
+        assert!(files[1].digest.stash().is_some() && files[2].digest.stash().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_all_keeps_what_the_cas_confirmed_before_a_check_failed()
+    -> buck2_error::Result<()> {
+        // One failed RPC fails the whole presence check, but the RPCs that succeeded before it
+        // stamped their digests. `find_all` must not ask the materializer for those digests.
+        // Give the store a file only the CAS has, which the stub confirms, and a file on disk,
+        // for which the stub fails the check. `find_all` must find both.
+        let temp = ProjectRootTemp::new()?;
+        let (store, _table) = store(temp.path());
+        let in_the_cas = file_of(&store, "blob_store test: find_all, confirmed by the CAS");
+        let on_disk = file_of(&store, "blob_store test: find_all, check failed");
+        cas_holding(&store, in_the_cas.digest.data(), Answer::Fail);
+        let paths = paths_of(temp.path(), &["blob_store test: find_all, check failed"])?;
+
+        assert!(store.find_all(&[in_the_cas, on_disk], &paths).await?);
+        assert_eq!(*paths.requests.lock().unwrap(), vec![1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_find_all_inserts_nothing_when_a_file_is_missing() -> buck2_error::Result<()> {
+        // When the materializer has no path for one of the files, the outputs of the entry
+        // can't be served, and stashing the other files would only cost time and disk. Give
+        // `find_all` a file that a tracked path has and a file that nothing has, and check that
+        // it returns `false` and leaves the stash empty.
+        let temp = ProjectRootTemp::new()?;
+        let (store, _table) = store(temp.path());
+        let paths = paths_of(temp.path(), &["blob_store test: find_all, on disk"])?;
+        let files = [
+            file_of(&store, "blob_store test: find_all, on disk"),
+            file_of(&store, "blob_store test: find_all, nowhere"),
+        ];
+
+        assert!(!store.find_all(&files, &paths).await?);
+        assert_eq!(store.stats().insertions, 0);
+        Ok(())
+    }
+
     #[cfg(not(fbcode_build))]
     #[tokio::test]
-    async fn test_find_without_a_cas_takes_the_tracked_path_at_once() -> buck2_error::Result<()> {
-        // A new daemon runs `find` for every output of a reloaded dep-file entry, and `find` asks
-        // the CAS through the daemon's presence checker. With no RE addresses configured it must
-        // go on to the tracked path at once, not after the 45 seconds that RE connection retries
-        // sleep for.
+    async fn test_find_all_without_a_cas_takes_the_tracked_path_at_once() -> buck2_error::Result<()>
+    {
+        // A new daemon runs `find_all` for the outputs of a reloaded dep-file entry, and
+        // `find_all` asks the CAS through the daemon's presence checker. With no RE addresses
+        // configured it must go on to the tracked path at once, not after the 45 seconds that RE
+        // connection retries sleep for.
         use buck2_common::cas_digest::DigestAlgorithm;
         use buck2_common::fbinit::get_or_init_fbcode_globals;
         use buck2_common::legacy_configs::configs::LegacyBuckConfig;
@@ -2118,20 +2531,16 @@ mod tests {
                 ))))
                 .is_ok()
         );
-        let on_disk = digest(b"blob_store test: find without a CAS");
-        let path = scratch(temp.path(), "on_disk");
-        fs_util::write(&path, b"blob_store test: find without a CAS")?;
-        let paths = PathOf {
-            path,
-            digest: on_disk.dupe(),
-        };
+        let paths = paths_of(temp.path(), &["blob_store test: find without a CAS"])?;
+        let on_disk = file_of(&store, "blob_store test: find without a CAS");
 
-        let found =
-            tokio::time::timeout(Duration::from_secs(10), store.find(&on_disk, false, &paths))
-                .await
-                .expect("`find` waited on RE connection retries")?
-                .expect("a tracked path has it");
-        assert!(found.stash().is_some());
+        let found = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.find_all(std::slice::from_ref(&on_disk), &paths),
+        )
+        .await
+        .expect("`find_all` waited on RE connection retries")?;
+        assert!(found && on_disk.digest.stash().is_some());
         Ok(())
     }
 
