@@ -71,8 +71,8 @@ blobs are downloaded files and can keep them longer than action outputs. A push
 needs the file in the CAS, so Buck2 then also uploads a file whose checksum
 isn't of a CAS digest algorithm, under the digest that it computes during the
 download. The qualifier holds the checksum that serves as the CAS digest. When
-there is none, it holds the SHA256 checksum, or the SHA1 checksum when there is
-no SHA256 checksum.
+there is none, it holds the strongest declared checksum: SHA512, then SHA256,
+then SHA1.
 
 When `asset_address` is set, Buck2 also asks the Remote Asset API for a download
 before it fetches the URL. A download with `size_bytes` is asked for after the

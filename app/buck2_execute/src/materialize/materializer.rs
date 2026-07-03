@@ -302,16 +302,17 @@ pub enum HeldContent {
 }
 
 /// The paths a materializer tracks, as the BlobStore takes content out of them
-/// (`BlobStore::find`).
+/// (`BlobStore::find_all`).
 #[async_trait]
 pub trait TrackedPaths: Send + Sync {
-    /// A tracked path holding a file of `digest`, held for reading until the lease drops;
-    /// `None` when no such path can be held without waiting, or the materializer does not know
-    /// its paths by digest (the deferred core).
-    async fn hold_file(
+    /// Returns one entry per digest, in the order of `digests`. An entry is a tracked path
+    /// that holds a file of the digest, held for reading until the lease drops. An entry is
+    /// `None` when no such path can be held without waiting, or when the materializer doesn't
+    /// know its paths by digest, as in the deferred core.
+    async fn hold_files(
         &self,
-        digest: &FileDigest,
-    ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>>;
+        digests: &[FileDigest],
+    ) -> buck2_error::Result<Vec<Option<(AbsNormPathBuf, ReadLease)>>>;
 }
 
 /// A trait providing methods to asynchronously materialize artifacts.
@@ -447,11 +448,14 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
     ) -> buck2_error::Result<()>;
 
     /// Makes the untracked content an action produced at `src`, which it holds `lease` for, the
-    /// artifact at `dest`, described by `value`. The content moves: `src` is the caller's to
-    /// produce and not to keep. Returns once `dest` is on disk, with a lease over it for the
-    /// readers that follow. The deferred core's: a disk-state materializer refuses it, since its
-    /// consumers find content by digest and a local output stays where its run wrote it,
-    /// reported through [`Materializer::declare_existing`].
+    /// artifact at `dest`, described by `value`. Returns once `dest` is on disk, with a lease
+    /// over it for the readers that follow. The deferred core's: a disk-state materializer
+    /// refuses it, since its consumers find content by digest and a local output stays where its
+    /// run wrote it, reported through [`Materializer::declare_existing`]. The deferred core copies
+    /// `src` to `dest` and keeps `src` and its record, which the next incremental run of an
+    /// action reuses. A caller that writes `src` only once drops the record with
+    /// [`Materializer::prepare_outputs`] and then deletes the file, once the publish has
+    /// succeeded. After a failure, the next copy to `dest` reads `src` again.
     async fn publish(
         &self,
         lease: &WriteLease,

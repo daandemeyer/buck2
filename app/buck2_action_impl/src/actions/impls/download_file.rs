@@ -31,11 +31,13 @@ use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileMetadata;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_common::io::trace::TracingIoProvider;
+use buck2_common::temp_path::TempPath;
 use buck2_core::category::CategoryRef;
-use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_error::BuckErrorContext;
+use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
 use buck2_error::conversion::from_any_with_tag;
@@ -50,7 +52,10 @@ use buck2_execute::materialize::http::http_head;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::materialize::materializer::DeclareMatchOutcome;
+use buck2_execute::materialize::materializer::WriteLease;
 use buck2_execute::re::presence::NegativeCache;
+use buck2_fs::error::IoResultExt;
+use buck2_fs::fs_util;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_http::HttpClient;
 use dupe::Dupe;
@@ -68,19 +73,26 @@ use crate::actions::impls::offline;
 enum DownloadFileActionError {
     #[error("Exactly one output file must be specified for a download file action, got {0}")]
     WrongNumberOfOutputs(usize),
-    #[error(
-        "Downloads using content-based path {0} must supply metadata (usually in the form of a sha1)!"
-    )]
-    ContentBasedPathWithoutMetadata(BuildArtifactPath),
 }
 
-enum DeclaredMetadata {
-    /// The file's digest is known without downloading it.
-    Known(FileMetadata),
-    /// No checksum the digest config accepts, or no size: only a download can tell.
-    Unknown,
-    /// The size had to come from a HEAD request, and that failed.
-    HeadFailed(buck2_error::Error),
+/// The size a download must have: `size_bytes` when it was given, else the declared metadata's
+/// (from the HEAD response). When `size_bytes` was given the metadata's size is `size_bytes`, so
+/// one size is checked and a mismatch is reported once.
+fn expected_size(metadata: Option<&FileMetadata>, size_bytes: Option<u64>) -> Option<u64> {
+    size_bytes.or_else(|| metadata.map(|metadata| metadata.digest.size()))
+}
+
+/// Fails if a size was declared (by `size_bytes` or a HEAD response) and the download has another.
+fn check_downloaded_size(expected: Option<u64>, actual: u64) -> buck2_error::Result<()> {
+    match expected {
+        Some(expected) if expected != actual => Err(buck2_error!(
+            ErrorTag::DownloadSizeMismatch,
+            "Downloaded size ({}) does not match expected size ({})",
+            actual,
+            expected,
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Allocative, Pagable)]
@@ -157,8 +169,8 @@ impl DownloadFileAction {
         }
     }
 
-    /// The declared checksum that serves as the CAS digest of the file: the SHA1 checksum when
-    /// the CAS allows SHA1, or else the SHA256 checksum when the CAS allows SHA256.
+    /// The digest of the declared checksum that this action names its output by: the sha1 when
+    /// the digest config accepts sha1, else the sha256 when it accepts sha256.
     fn declared_digest(&self, digest_config: DigestConfig) -> Option<RawDigest> {
         if digest_config.cas_digest_config().allows_sha1() {
             self.inner
@@ -175,38 +187,37 @@ impl DownloadFileAction {
         }
     }
 
-    /// Works out what the downloaded file's metadata will be without downloading it.
+    /// Works out what the downloaded file's metadata will be without downloading it: `digest`,
+    /// with the size from `size_bytes` or the HEAD response.
     async fn declared_metadata(
         &self,
         client: &HttpClient,
+        digest: RawDigest,
         digest_config: DigestConfig,
-    ) -> DeclaredMetadata {
-        let digest = match self.declared_digest(digest_config) {
-            Some(digest) => digest,
-            None => return DeclaredMetadata::Unknown,
-        };
-
+    ) -> Option<FileMetadata> {
         let size = match self.inner.size_bytes {
-            Some(s) => Some(s),
+            Some(size) => size,
             None => match self.head_content_length(client).await {
-                Ok(size) => size,
-                Err(e) => return DeclaredMetadata::HeadFailed(e),
+                Ok(size) => size?,
+                Err(e) => {
+                    // Not a soft error: servers legitimately refuse HEAD, and a server that is
+                    // actually down fails the GET that follows.
+                    tracing::debug!(
+                        "HEAD request for `{}` failed, downloading instead: {:#}",
+                        self.url(client),
+                        e
+                    );
+                    return None;
+                }
             },
         };
-
-        match size {
-            Some(size) => {
-                let digest = TrackedFileDigest::new(
-                    FileDigest::new(digest, size),
-                    digest_config.cas_digest_config(),
-                );
-                DeclaredMetadata::Known(FileMetadata {
-                    digest,
-                    is_executable: self.inner.is_executable,
-                })
-            }
-            None => DeclaredMetadata::Unknown,
-        }
+        Some(FileMetadata {
+            digest: TrackedFileDigest::new(
+                FileDigest::new(digest, size),
+                digest_config.cas_digest_config(),
+            ),
+            is_executable: self.inner.is_executable,
+        })
     }
 
     /// The `Content-Length` a HEAD request reports for the URL, if the server sends one.
@@ -239,6 +250,17 @@ impl DownloadFileAction {
             })
     }
 
+    /// Where a run action produces this output before it knows the content-based path.
+    fn placeholder_path(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        ctx.fs().resolve_build(
+            self.output().get_path(),
+            Some(&ContentBasedPathHash::for_output_artifact()),
+        )
+    }
+
     fn output_path(
         &self,
         ctx: &dyn ActionExecutionCtx,
@@ -264,7 +286,7 @@ impl DownloadFileAction {
         ctx: &dyn ActionExecutionCtx,
         size: Option<u64>,
     ) -> buck2_error::Result<Option<ArtifactValue>> {
-        if !ctx.cas_configured() {
+        if !ctx.cas_configured() || ctx.skip_cache_read() {
             return Ok(None);
         }
         let client = ctx.re_client().with_use_case(ctx.invocation_re_use_case());
@@ -324,8 +346,8 @@ impl DownloadFileAction {
 
     /// Declares the output as a CAS download when the CAS already holds the content, which
     /// leaves nothing to fetch from the origin server or to write to disk now. `None` when the
-    /// content is not there, is about to expire, or there is no CAS to ask. Asked under
-    /// `--local-only` and `--no-remote-cache` too, unlike a write's or copy's probe
+    /// content is not there, is about to expire, there is no CAS to ask, or under
+    /// `--no-remote-cache`. Asked under `--local-only` too, unlike a write's or copy's probe
     /// (`ActionExecutionCtx::may_probe_cas`): the CAS stands in for the URL here, not for a cache.
     async fn declare_from_cas(
         &self,
@@ -333,7 +355,7 @@ impl DownloadFileAction {
         metadata: &FileMetadata,
         negative_cache: NegativeCache,
     ) -> buck2_error::Result<Option<ArtifactValue>> {
-        if !ctx.cas_configured() {
+        if !ctx.cas_configured() || ctx.skip_cache_read() {
             return Ok(None);
         }
         let use_case = ctx.invocation_re_use_case();
@@ -416,33 +438,73 @@ impl DownloadFileAction {
         Ok(Some(value))
     }
 
-    /// Puts the content at the output path now.
+    /// Puts the content on disk now. A content-based output goes through a temporary file under
+    /// the deferred core, and to the placeholder path under the disk-state core when its path is
+    /// not known before the download.
     async fn download(
         &self,
         ctx: &dyn ActionExecutionCtx,
         client: &HttpClient,
         url: &str,
+        declared: Option<RawDigest>,
         metadata: Option<&FileMetadata>,
     ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {
         let materializer = ctx.materializer();
+        let is_content_based = self.output().get_path().is_content_based_path();
 
-        let path = match metadata {
-            Some(metadata) => self.output_path(ctx, &ArtifactValue::file(metadata.dupe()))?,
-            None => ctx.fs().resolve_build(self.output().get_path(), None)?,
+        let declared_path = match metadata {
+            Some(metadata) => Some(self.output_path(ctx, &ArtifactValue::file(metadata.dupe()))?),
+            None => None,
+        };
+
+        // The deferred core gives two configurations of this action no exclusive access to the
+        // content-based path. A download straight to it can rewrite the file while the consumers
+        // of the other configuration read it. Under the deferred core, a content-based download
+        // goes to a file with a random name next to the placeholder path and is published from
+        // there, the way a run action's content-based output is.
+        let temp = if is_content_based && !materializer.is_disk_state() {
+            let placeholder = self.placeholder_path(ctx)?;
+            let dir = placeholder
+                .parent()
+                .internal_error("A placeholder path has no parent")?;
+            Some(TempPath::new_in(&ctx.fs().fs().resolve(dir))?)
+        } else {
+            None
+        };
+        let path = match (&temp, declared_path) {
+            (Some(temp), _) => ctx.fs().fs().relativize(temp.path())?.into_owned(),
+            (None, Some(path)) => path,
+            // Under the disk-state core, a content-based output whose path is not known before
+            // the download is written to the placeholder path and reported there, as a run
+            // action's output is. Its consumers find it by digest.
+            (None, None) if is_content_based => self.placeholder_path(ctx)?,
+            (None, None) => ctx.fs().resolve_build(self.output().get_path(), None)?,
         };
 
         // Whatever is at the path is stale or untracked; the `declare_existing` below replaces
         // the materializer's record of it, so the disk has to be cleared to match. The lease is
         // held until that report is in.
         let output_lease = materializer.prepare_outputs(vec![path.clone()]).await?;
-        ctx.blocking_executor()
-            .execute_io(
-                Box::new(CleanOutputPaths {
-                    paths: vec![path.clone()],
-                }),
-                ctx.cancellation_context(),
-            )
-            .await?;
+        // Except for a plain file, which may be another configuration's download of the same
+        // content-based path that its consumers are reading: `http_download` replaces it
+        // atomically. Nothing at all needs no clearing, and clearing it anyway could remove such a
+        // download that lands in between.
+        let dest = ctx.fs().fs().resolve(&path);
+        let obstructed = match fs_util::symlink_metadata_if_exists(&dest) {
+            Ok(metadata) => metadata.is_some_and(|metadata| !metadata.is_file()),
+            // Such as a file in a parent position, which clearing repairs.
+            Err(_) => true,
+        };
+        if obstructed {
+            ctx.blocking_executor()
+                .execute_io(
+                    Box::new(CleanOutputPaths {
+                        paths: vec![path.clone()],
+                    }),
+                    ctx.cancellation_context(),
+                )
+                .await?;
+        }
 
         let digest = http_download(
             client,
@@ -457,40 +519,54 @@ impl DownloadFileAction {
 
         // RE knows this file by the digest (checksum, size), where the size came from
         // `size_bytes` or the HEAD response rather than from the content. A wrong size would leave
-        // every remote consumer unable to find its input, so it is caught here.
-        if let Some(metadata) = metadata
-            && digest.size() != metadata.digest.size()
-        {
-            return Err(buck2_error!(
-                ErrorTag::DownloadSizeMismatch,
-                "Downloaded size ({}) does not match expected size ({})",
-                digest.size(),
-                metadata.digest.size(),
-            ));
-        }
+        // every remote consumer unable to find its input, so it is caught here. `size_bytes` is
+        // checked whenever it is given, also when no digest could be declared up front (a
+        // sha512-only download, or a checksum the digest config does not accept).
+        check_downloaded_size(
+            expected_size(metadata, self.inner.size_bytes),
+            digest.size(),
+        )?;
 
-        // The declared metadata, when there is any, is the value: the checksum verified the
-        // content and the size was checked above, and a content-based output path was resolved
-        // from it. The digest the download computed is under the digest config's preferred
-        // algorithm, which need not be the checksum's, so it only stands in when nothing was
-        // declared.
-        let file = match metadata {
-            Some(metadata) => metadata.dupe(),
-            None => FileMetadata {
-                digest,
-                is_executable: self.inner.is_executable,
-            },
+        // The value has the declared digest whenever there is one (see `declared_digest`), also
+        // when the size had to come from the download. The checksum verified the content, and the
+        // size was checked above. A content-based path is resolved from the value, so it does not
+        // depend on whether the HEAD request succeeded. The digest the download computed is under
+        // the digest config's preferred algorithm, which need not be the checksum's. It is only
+        // used when there is no declared digest.
+        let digest = match declared {
+            Some(declared) => TrackedFileDigest::new(
+                FileDigest::new(declared, digest.size()),
+                ctx.digest_config().cas_digest_config(),
+            ),
+            None => digest,
+        };
+        let file = FileMetadata {
+            digest,
+            is_executable: self.inner.is_executable,
         };
         let value = ArtifactValue::file(file.dupe());
-        materializer
-            .declare_existing(
-                &output_lease,
-                vec![DeclareArtifactPayload {
-                    path: path.clone(),
-                    artifact: value.dupe(),
-                }],
-            )
-            .await?;
+        let path = match temp {
+            Some(temp) => {
+                let dest = self.output_path(ctx, &value)?;
+                // From here on the materializer reads the file, so `temp` must not delete it.
+                temp.keep();
+                self.publish(ctx, output_lease, path, dest.clone(), value.dupe())
+                    .await?;
+                dest
+            }
+            None => {
+                materializer
+                    .declare_existing(
+                        &output_lease,
+                        vec![DeclareArtifactPayload {
+                            path: path.clone(),
+                            artifact: value.dupe(),
+                        }],
+                    )
+                    .await?;
+                path
+            }
+        };
 
         // Without a declared checksum that serves as the CAS digest, the CAS lookup can't find
         // the file. The upload is then only useful for the push, which needs the file in the CAS.
@@ -501,6 +577,62 @@ impl DownloadFileAction {
         }
 
         Ok((value, ActionExecutionKind::Simple))
+    }
+
+    /// Makes the download at `path`, which `lease` holds, the output at its content-based path
+    /// `dest`, under the deferred core.
+    async fn publish(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+        lease: WriteLease,
+        path: ProjectRelativePathBuf,
+        dest: ProjectRelativePathBuf,
+        value: ArtifactValue,
+    ) -> buck2_error::Result<()> {
+        // `buck2 clean --stale` deletes untracked files under `art/`, also while the download
+        // runs. Unless `buck2.readonly_outputs` is set, the deferred core records `path` without
+        // looking at it. A copy from a missing file would then fail for every configuration until
+        // the daemon restarts. A run action finds a missing output when it hashes its outputs
+        // from disk. This check is the download's equivalent, and it narrows the window to the
+        // time between the check and the publish.
+        fs_util::symlink_metadata(ctx.fs().fs().resolve(&path))
+            .categorize_internal()
+            .buck_error_context("The downloaded file is missing")?;
+
+        // After a failed copy, the next copy to `dest` reads `path` again, so `path` stays tracked
+        // until `buck2 clean --stale` removes it. The publish and the removal after a successful
+        // copy run in a critical section. A cancellation would otherwise skip the removal and
+        // leave a tracked copy of the download until `buck2 clean --stale` removes it.
+        let materializer = ctx.materializer();
+        ctx.cancellation_context()
+            .critical_section(|| async move {
+                drop(
+                    materializer
+                        .publish(&lease, path.clone(), dest, value)
+                        .await?,
+                );
+                // Once the publish returns, the copy at `dest` has finished, and the materializer
+                // resolves `dest` to itself rather than to `path`. Failures are only logged,
+                // because the output is in place at `dest`.
+                if let Err(e) = materializer.prepare_outputs(vec![path.clone()]).await {
+                    tracing::debug!("Failed to untrack `{}`: {:#}", path, e);
+                    return Ok(());
+                }
+                if let Err(e) = ctx
+                    .blocking_executor()
+                    .execute_io(
+                        Box::new(CleanOutputPaths {
+                            paths: vec![path.clone()],
+                        }),
+                        ctx.cancellation_context(),
+                    )
+                    .await
+                {
+                    tracing::debug!("Failed to delete `{}`: {:#}", path, e);
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Lets the probe in `declare_from_cas` find the file on other machines. Returns whether the
@@ -603,39 +735,20 @@ impl DownloadFileAction {
     async fn declare_or_download(
         &self,
         ctx: &dyn ActionExecutionCtx,
-    ) -> Result<(ArtifactValue, ActionExecutionKind), ExecuteError> {
+    ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {
         let client = ctx.http_client();
         let url = self.url(client);
-        let is_content_based = self.output().get_path().is_content_based_path();
-
-        let metadata = match self.declared_metadata(client, ctx.digest_config()).await {
-            DeclaredMetadata::Known(metadata) => Some(metadata),
-            DeclaredMetadata::Unknown => None,
-            DeclaredMetadata::HeadFailed(e) => {
-                if is_content_based {
-                    return Err(e.into());
-                }
-                // Not a soft error: servers legitimately refuse HEAD, and a server that is
-                // actually down fails the GET that follows.
-                tracing::debug!(
-                    "HEAD request for `{}` failed, downloading instead: {:#}",
-                    url,
-                    e
-                );
-                None
+        let declared = self.declared_digest(ctx.digest_config());
+        let metadata = match declared {
+            Some(digest) => {
+                self.declared_metadata(client, digest, ctx.digest_config())
+                    .await
             }
+            None => None,
         };
-        if metadata.is_none() && is_content_based {
-            return Err(ExecuteError::Error {
-                error: DownloadFileActionError::ContentBasedPathWithoutMetadata(
-                    self.output().get_path().dupe(),
-                )
-                .into(),
-            });
-        }
 
         let Some(metadata) = &metadata else {
-            return Ok(self.download(ctx, client, url, None).await?);
+            return self.download(ctx, client, url, declared, None).await;
         };
         // A stale miss only costs the download that would otherwise have been skipped.
         if let Some(value) = self
@@ -657,7 +770,8 @@ impl DownloadFileAction {
         {
             return Ok((value, ActionExecutionKind::Deferred));
         }
-        Ok(self.download(ctx, client, url, Some(metadata)).await?)
+        self.download(ctx, client, url, declared, Some(metadata))
+            .await
     }
 
     /// Execute this action for offline builds (e.g. no network).
@@ -754,6 +868,32 @@ impl Action for DownloadFileAction {
             },
         ))
     }
+
+    fn output_values(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+    ) -> buck2_error::Result<Option<ActionOutputs>> {
+        let digest_config = ctx.digest_config();
+        let (Some(digest), Some(size)) =
+            (self.declared_digest(digest_config), self.inner.size_bytes)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ActionOutputs::from_single(
+            self.output().get_path().dupe(),
+            ArtifactValue::file(FileMetadata {
+                digest: TrackedFileDigest::new(
+                    FileDigest::new(digest, size),
+                    digest_config.cas_digest_config(),
+                ),
+                is_executable: self.inner.is_executable,
+            }),
+        )))
+    }
+
+    fn supports_output_values(&self) -> bool {
+        true
+    }
 }
 
 /// The checksum that the `checksum.sri` qualifier of a download holds. Qualifier names must be
@@ -763,18 +903,23 @@ impl Action for DownloadFileAction {
 /// checksum, but a file from the CAS is known only by its CAS digest. Without such a checksum,
 /// only a download pushes the file, and the qualifier holds the strongest declared checksum.
 fn asset_checksum(checksum: &Checksum, cas_digest_config: CasDigestConfig) -> (&'static str, &str) {
-    match checksum {
-        Checksum::Sha1(sha1) | Checksum::Both { sha1, .. } if cas_digest_config.allows_sha1() => {
-            ("sha1", sha1)
-        }
-        Checksum::Sha256(sha256) | Checksum::Both { sha256, .. } => ("sha256", sha256),
-        Checksum::Sha1(sha1) => ("sha1", sha1),
-    }
+    let cas_digest = if cas_digest_config.allows_sha1() {
+        checksum.sha1().map(|sha1| ("sha1", sha1))
+    } else if cas_digest_config.allows_sha256() {
+        checksum.sha256().map(|sha256| ("sha256", sha256))
+    } else {
+        None
+    };
+    cas_digest
+        .or_else(|| checksum.sha512().map(|sha512| ("sha512", sha512)))
+        .or_else(|| checksum.sha256().map(|sha256| ("sha256", sha256)))
+        .or_else(|| checksum.sha1().map(|sha1| ("sha1", sha1)))
+        .expect("a checksum has at least one entry")
 }
 
 /// The Subresource Integrity string of a hex `checksum` of `algorithm`.
 fn subresource_integrity(algorithm: &str, checksum: &str) -> String {
-    // `Checksum::new` accepts only hex digits.
+    // `Checksum::from_pairs` accepts only hex digits.
     let bytes = hex::decode(checksum.as_bytes()).expect("a checksum is hex");
     format!("{algorithm}-{}", STANDARD.encode(bytes))
 }
@@ -782,13 +927,13 @@ fn subresource_integrity(algorithm: &str, checksum: &str) -> String {
 #[cfg(test)]
 mod tests {
     use buck2_common::cas_digest::testing;
-    use buck2_execute::materialize::http::Checksum;
+    use buck2_execute::materialize::http::ChecksumAlgorithm;
 
-    use super::asset_checksum;
-    use super::subresource_integrity;
+    use super::*;
 
     const SHA1_OF_FOO: &str = "0beec7b5ea3f0fdbc95d0dd47f3c5bc275da8a33";
     const SHA256_OF_FOO: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+    const SHA512_OF_FOO: &str = "f7fbba6e0636f890e56fbbf3283e524c6fa3204ae298382d624741d0dc6638326e282c41be5e4254d8820772c5518a2c5a8c0c7f7eda19594a7eb539453e1ed7";
 
     // TODO: This needs proper tests, but right now it's kind of a pain to get the
     //       action framework up and running to test actions
@@ -796,24 +941,68 @@ mod tests {
     fn downloads_file() {}
 
     #[test]
+    fn test_check_downloaded_size() {
+        // A wrong size is refused, also when the checksum alone cannot name a CAS digest (a
+        // sha512-only download).
+        let err = check_downloaded_size(Some(6), 7).unwrap_err();
+        assert!(err.has_tag(ErrorTag::DownloadSizeMismatch));
+        assert!(
+            format!("{err:#}").contains("Downloaded size (7) does not match expected size (6)")
+        );
+
+        // A right size, or no declared size, is accepted.
+        check_downloaded_size(Some(6), 6).unwrap();
+        check_downloaded_size(None, 6).unwrap();
+    }
+
+    #[test]
+    fn test_expected_size() {
+        // `size_bytes` is checked whenever it is given, with or without declared metadata (none
+        // is declared for a sha512-only download, or a sha256 under a sha1 digest config).
+        assert_eq!(expected_size(None, Some(6)), Some(6));
+        assert_eq!(expected_size(None, None), None);
+
+        let metadata = FileMetadata {
+            digest: TrackedFileDigest::new(
+                FileDigest::from_content(b"foobar", testing::sha256()),
+                testing::sha256(),
+            ),
+            is_executable: false,
+        };
+        // Metadata carries `size_bytes` when that was given; alone it is the HEAD response's size.
+        assert_eq!(expected_size(Some(&metadata), Some(6)), Some(6));
+        assert_eq!(expected_size(Some(&metadata), None), Some(6));
+    }
+
+    #[test]
     fn test_asset_checksum_is_the_cas_digest_or_the_strongest() -> buck2_error::Result<()> {
         // The qualifier holds the checksum that serves as the CAS digest: SHA1 on a CAS that
         // allows SHA1, SHA256 on a SHA256 CAS. On a BLAKE3 CAS no checksum serves as the CAS
-        // digest, and the qualifier holds the SHA256 checksum, or the SHA1 checksum when that is
-        // the only one. The string is the algorithm and the base64 of the raw checksum.
-        let both = Checksum::new(Some(SHA1_OF_FOO), Some(SHA256_OF_FOO))?;
-        let only_sha1 = Checksum::new(Some(SHA1_OF_FOO), None)?;
+        // digest, and the qualifier holds the strongest declared checksum. The string is the
+        // algorithm and the base64 of the raw checksum.
+        let both = Checksum::from_pairs(&[
+            (ChecksumAlgorithm::Sha1, SHA1_OF_FOO),
+            (ChecksumAlgorithm::Sha256, SHA256_OF_FOO),
+        ])?;
+        let only_sha1 = Checksum::from_pairs(&[(ChecksumAlgorithm::Sha1, SHA1_OF_FOO)])?;
+        let with_sha512 = Checksum::from_pairs(&[
+            (ChecksumAlgorithm::Sha256, SHA256_OF_FOO),
+            (ChecksumAlgorithm::Sha512, SHA512_OF_FOO),
+        ])?;
         let sri = |checksum, config| {
             let (algorithm, hex) = asset_checksum(checksum, config);
             subresource_integrity(algorithm, hex)
         };
         let sha1_sri = "sha1-C+7Hteo/D9vJXQ3UfzxbwnXaijM=";
         let sha256_sri = "sha256-LCa0a2j/xo/5m0U8HTBBNBNCLXBkg7+g+YpeiGJm564=";
+        let sha512_sri = "sha512-9/u6bgY2+JDlb7vzKD5STG+jIErimDgtYkdB0NxmODJuKCxBvl5CVNiCB3LFUYosWowMf37aGVlKfrU5RT4e1w==";
 
         assert_eq!(sri(&both, testing::sha1()), sha1_sri);
         assert_eq!(sri(&both, testing::sha256()), sha256_sri);
         assert_eq!(sri(&both, testing::blake3()), sha256_sri);
         assert_eq!(sri(&only_sha1, testing::blake3()), sha1_sri);
+        assert_eq!(sri(&with_sha512, testing::sha256()), sha256_sri);
+        assert_eq!(sri(&with_sha512, testing::blake3()), sha512_sri);
         Ok(())
     }
 }

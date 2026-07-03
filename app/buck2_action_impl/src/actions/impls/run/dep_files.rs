@@ -2085,13 +2085,7 @@ async fn outputs_are_still_available(
             DirectoryEntry::Leaf(_) => {}
         }
     }
-    let found = buck2_util::future::try_join_all(
-        files
-            .iter()
-            .map(|file| store.find(file.digest.data(), file.is_executable, ctx.materializer())),
-    )
-    .await?;
-    Ok(found.iter().all(|found| found.is_some()))
+    store.find_all(&files, ctx.materializer()).await
 }
 
 /// The deferred core's check: the outputs declared at their paths, re-declared by the match,
