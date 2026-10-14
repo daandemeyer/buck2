@@ -57,6 +57,9 @@ pub struct RunActionKnobs {
     /// Record the action graph in the event log, from the request's `--log-action-graph` or
     /// `event_log.action_graph`.
     pub log_action_graph: bool,
+
+    /// Whether `download_file` uploads the file it downloaded to the CAS.
+    pub upload_downloads_to_cas: bool,
 }
 
 pub trait HasRunActionKnobs {

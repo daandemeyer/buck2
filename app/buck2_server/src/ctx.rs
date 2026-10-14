@@ -542,6 +542,7 @@ impl<'a> ServerCommandContext<'a> {
                 .build_options
                 .as_ref()
                 .is_some_and(|options| options.log_action_graph),
+            upload_downloads_to_cas: false,
         };
 
         let concurrency = self
@@ -1167,6 +1168,14 @@ impl DiceCommandUpdater<'_, '_> {
         run_action_knobs.log_action_graph |= invocation_settings
             .event_log
             .action_graph(&mut buckconfig)?;
+
+        run_action_knobs.upload_downloads_to_cas = root_config
+            .parse::<bool>(BuckconfigKeyRef {
+                section: "buck2",
+                property: "upload_downloads_to_cas",
+            })?
+            .unwrap_or(false)
+            && !self.skip_cache_write;
 
         let output_trees_download_config = OutputTreesDownloadConfig::new(
             remote_execution.output_trees_download_max_concurrent_bytes(&mut buckconfig)?,
