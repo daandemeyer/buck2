@@ -171,13 +171,12 @@ jobs:
         with:
           tag: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: facebook/dotslash-publish-release@v1
+      - uses: ./.github/actions/publish_dotslash
         if: steps.once.outputs.release == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          config: .github/dotslash-config.json
           tag: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          release_targets: ${{ vars.BUCK2_RELEASE_TARGETS }}
 
   release_kosabi_bi_monthly:
     name: Upload the Kosabi jars to the bi-monthly tag
