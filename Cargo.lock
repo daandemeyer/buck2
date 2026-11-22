@@ -1129,6 +1129,7 @@ dependencies = [
  "dice",
  "dice_futures",
  "dupe",
+ "httptest",
  "indoc",
  "itertools 0.16.0",
  "maplit",
