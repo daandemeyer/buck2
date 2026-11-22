@@ -86,7 +86,7 @@ pub trait PreparedCommandOptionalExecutor: Send + Sync {
         cancellations: &CancellationContext,
     ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager>;
 
-    /// buck2 looks up output values only when this returns `true`.
+    /// buck2 looks up output values and lookup-first actions only when this returns `true`.
     fn lookups_can_hit(&self) -> bool {
         false
     }
@@ -101,6 +101,28 @@ pub trait PreparedCommandOptionalExecutor: Send + Sync {
     {
         Ok(None)
     }
+
+    /// Looks up the normal entry of `command` like `maybe_execute`, but declares nothing in the
+    /// materializer, so that the caller can check the output values first. It uploads nothing,
+    /// because the input values of `command` can name files that neither the disk nor the CAS
+    /// holds. Returns `None` when the cache holds no successful result for `command`.
+    async fn look_up_normal(
+        &self,
+        _command: &PreparedCommand<'_, '_>,
+        _manager: CommandExecutionManager,
+    ) -> buck2_error::Result<Option<ActionCacheHit>> {
+        Ok(None)
+    }
+}
+
+pub struct ActionCacheHit {
+    pub result: CommandExecutionResult,
+    pub stage: buck2_data::CacheHit,
+    pub executor_preference: ExecutorPreference,
+    pub input_files_bytes: u64,
+    /// The cache doesn't know the `allow_dep_file_cache_upload` of the action, so `look_up_normal`
+    /// returns false. The caller of `look_up_normal` sets the value of the action.
+    pub allow_dep_file_cache_upload: bool,
 }
 
 #[async_trait]
@@ -126,6 +148,14 @@ impl PreparedCommandOptionalExecutor for Arc<dyn PreparedCommandOptionalExecutor
     ) -> buck2_error::Result<Option<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>>>
     {
         (**self).look_up_digests_only(command).await
+    }
+
+    async fn look_up_normal(
+        &self,
+        command: &PreparedCommand<'_, '_>,
+        manager: CommandExecutionManager,
+    ) -> buck2_error::Result<Option<ActionCacheHit>> {
+        (**self).look_up_normal(command, manager).await
     }
 }
 
