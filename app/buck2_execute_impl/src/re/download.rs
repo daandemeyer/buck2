@@ -323,7 +323,7 @@ pub struct CasDownloader<'a> {
 /// Where a download's time went. Measured for every download; reported for cache hits. A phase
 /// the download did not reach, because it failed earlier, stays `None`.
 #[derive(Default)]
-struct DownloadPhases {
+pub(crate) struct DownloadPhases {
     tree_admission: Option<Duration>,
     tree_fetch: Option<Duration>,
     local_bookkeeping: Option<Duration>,
@@ -482,7 +482,7 @@ impl CasDownloader<'_> {
         ControlFlow::Continue((manager, outputs))
     }
 
-    async fn extract_artifacts<'a>(
+    pub(crate) async fn extract_artifacts<'a>(
         &self,
         identity: &ReActionIdentity<'_>,
         paths: &CommandExecutionPaths,
