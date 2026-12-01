@@ -533,12 +533,12 @@ impl<T: IoHandler + 'static> Drop for ForgetFilled<'_, T> {
 
 #[async_trait]
 impl<T: IoHandler + Allocative> TrackedPaths for DeferredMaterializerAccessor<T> {
-    async fn hold_file(
+    async fn hold_files(
         &self,
-        _digest: &FileDigest,
-    ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>> {
+        digests: &[FileDigest],
+    ) -> buck2_error::Result<Vec<Option<(AbsNormPathBuf, ReadLease)>>> {
         // This core knows its paths by declaration, not by digest.
-        Ok(None)
+        Ok(digests.iter().map(|_| None).collect())
     }
 }
 
