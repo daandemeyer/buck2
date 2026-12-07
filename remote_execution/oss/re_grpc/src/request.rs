@@ -171,3 +171,26 @@ pub struct WriteActionResultRequest {
     pub platform: Option<TPlatform>,
     pub _dot_dot: (),
 }
+
+/// A Remote Asset API `FetchBlob` request.
+#[derive(Default)]
+pub struct FetchBlobRequest {
+    pub uris: Vec<String>,
+    /// Qualifiers as `(name, value)` pairs.
+    pub qualifiers: Vec<(String, String)>,
+    /// The function of the digest. The server picks one when this is `None`.
+    pub digest_function: Option<DigestFunction>,
+    pub _dot_dot: (),
+}
+
+/// A Remote Asset API `PushBlob` request. The blob must already be in the CAS.
+#[derive(Default)]
+pub struct PushBlobRequest {
+    pub uris: Vec<String>,
+    /// Qualifiers as `(name, value)` pairs.
+    pub qualifiers: Vec<(String, String)>,
+    pub digest: TDigest,
+    /// The function of the digest. The server picks one when this is `None`.
+    pub digest_function: Option<DigestFunction>,
+    pub _dot_dot: (),
+}
