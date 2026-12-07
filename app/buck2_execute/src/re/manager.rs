@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use allocative::Allocative;
 use buck2_common::cas_digest::DigestAlgorithm;
+use buck2_common::cas_digest::DigestAlgorithmFamily;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::async_once_cell::AsyncOnceCell;
 use buck2_core::buck2_env;
@@ -455,6 +456,37 @@ impl ManagedRemoteExecutionClient {
                 files_with_digest,
                 directories,
                 inlined_blobs_with_digest,
+                &self.no_action_metadata,
+            )
+            .await
+    }
+
+    /// Whether there is a Remote Asset API to talk to. Unlike the calls to it, this doesn't
+    /// connect to RE.
+    pub fn has_remote_asset_api(&self) -> buck2_error::Result<bool> {
+        Ok(self
+            .lock()?
+            .config
+            .static_metadata
+            .remote_asset_configured())
+    }
+
+    /// See [`RemoteExecutionClient::push_blob`].
+    pub async fn push_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest: TDigest,
+        digest_algorithm: DigestAlgorithmFamily,
+    ) -> buck2_error::Result<()> {
+        self.lock()?
+            .get()
+            .await?
+            .push_blob(
+                uris,
+                qualifiers,
+                digest,
+                digest_algorithm,
                 &self.no_action_metadata,
             )
             .await
