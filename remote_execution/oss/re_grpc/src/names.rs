@@ -13,6 +13,11 @@
 //! first is made here, so that none is made without the second, and none for a function that
 //! the server it goes to says it does not have.
 
+use std::time::Duration;
+
+use re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobRequest;
+use re_grpc_proto::build::bazel::remote::asset::v1::PushBlobRequest;
+use re_grpc_proto::build::bazel::remote::asset::v1::Qualifier;
 use re_grpc_proto::build::bazel::remote::execution::v2::ActionResult;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsRequest;
@@ -174,6 +179,47 @@ impl BlobNames {
         Ok(groups
             .map(|(function, group)| (NamedFunction(Self::field(function)), group))
             .collect())
+    }
+
+    /// A Remote Asset API request for the blob of `uris` and `qualifiers`, as a digest of
+    /// `function`. The server may download the asset from its origin, and stops after `timeout`.
+    pub(crate) fn fetch_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<Qualifier>,
+        function: Option<DigestFunction>,
+        timeout: Duration,
+    ) -> FetchBlobRequest {
+        FetchBlobRequest {
+            instance_name: self.instance_name(),
+            timeout: Some(prost_types::Duration {
+                seconds: timeout.as_secs() as i64,
+                nanos: timeout.subsec_nanos() as i32,
+            }),
+            uris,
+            qualifiers,
+            digest_function: Self::field(function),
+            ..Default::default()
+        }
+    }
+
+    /// A Remote Asset API request to associate `digest`, a digest of `function`, with `uris` and
+    /// `qualifiers`.
+    pub(crate) fn push_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<Qualifier>,
+        digest: &TDigest,
+        function: Option<DigestFunction>,
+    ) -> PushBlobRequest {
+        PushBlobRequest {
+            instance_name: self.instance_name(),
+            uris,
+            qualifiers,
+            blob_digest: Some(tdigest_to(digest)),
+            digest_function: Self::field(function),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn find_missing_blobs(

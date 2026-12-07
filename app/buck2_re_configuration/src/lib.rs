@@ -489,6 +489,10 @@ pub struct Buck2OssReConfiguration {
     pub engine_address: Option<String>,
     /// Address for RBE Action Cache service.
     pub action_cache_address: Option<String>,
+    /// Address for the Remote Asset API (`Fetch` and `Push` services). Unlike the other
+    /// addresses, this doesn't default to `address`, because many servers don't implement the
+    /// Remote Asset API.
+    pub asset_address: Option<String>,
     /// Whether to use TLS to interact with remote execution.
     pub tls: bool,
     /// Path to a CA certificates bundle. This must be PEM-encoded. If none is set, a default
@@ -598,6 +602,10 @@ impl Buck2OssReConfiguration {
                     property: "action_cache_address",
                 })?
                 .or(default_address),
+            asset_address: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "asset_address",
+            })?,
             tls: legacy_config
                 .parse(BuckconfigKeyRef {
                     section: BUCK2_RE_CLIENT_CFG_SECTION,
