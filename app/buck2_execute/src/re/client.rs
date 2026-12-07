@@ -578,6 +578,21 @@ impl RemoteExecutionClient {
             .await
     }
 
+    /// The blob that the Remote Asset API associates with `uris` and `qualifiers`, as a digest of
+    /// the `digest_algorithm` family. `None` when the server doesn't know the asset.
+    pub async fn fetch_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest_algorithm: DigestAlgorithmFamily,
+        metadata: &RemoteExecutionMetadata,
+    ) -> buck2_error::Result<Option<TDigest>> {
+        self.data
+            .client
+            .fetch_blob(uris, qualifiers, digest_algorithm, metadata)
+            .await
+    }
+
     /// Associates `digest`, which must be in the CAS already, with `uris` and `qualifiers` in the
     /// Remote Asset API.
     pub async fn push_blob(
@@ -2218,6 +2233,41 @@ impl RemoteExecutionClientImpl {
                 )
                 .await,
         )
+    }
+
+    async fn fetch_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest_algorithm: DigestAlgorithmFamily,
+        metadata: &RemoteExecutionMetadata,
+    ) -> buck2_error::Result<Option<TDigest>> {
+        #[cfg(fbcode_build)]
+        {
+            let _unused = (uris, qualifiers, digest_algorithm, metadata);
+            Err(buck2_error::internal_error!(
+                "The RE client has no Remote Asset API"
+            ))
+        }
+        #[cfg(not(fbcode_build))]
+        {
+            let digest_function = Some(remote_asset_digest_function(digest_algorithm)?);
+            with_error_handler(
+                "fetch_blob",
+                self.get_session_id(),
+                self.client()
+                    .fetch_blob(
+                        metadata,
+                        RE::FetchBlobRequest {
+                            uris,
+                            qualifiers,
+                            digest_function,
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+            )
+        }
     }
 
     async fn push_blob(

@@ -253,6 +253,65 @@ impl DownloadFileAction {
         )
     }
 
+    /// Declares the output as a CAS download when `size_bytes` isn't declared, the Remote Asset
+    /// API knows the size of the content of the declared checksum that serves as the CAS digest,
+    /// and the CAS holds the content. That spares the HEAD request for the size. `None` in every
+    /// other case, including when the server can't answer.
+    async fn declare_from_asset_api(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+    ) -> buck2_error::Result<Option<ArtifactValue>> {
+        if self.inner.size_bytes.is_some() || !ctx.cas_configured() {
+            return Ok(None);
+        }
+        let client = ctx.re_client().with_use_case(ctx.invocation_re_use_case());
+        if !client.has_remote_asset_api()? {
+            return Ok(None);
+        }
+        // Without a checksum that serves as the CAS digest, nothing can check the content that
+        // the server associates with the download, because a server may store a push without
+        // checking its qualifiers.
+        let Some(declared) = self.declared_digest(ctx.digest_config()) else {
+            return Ok(None);
+        };
+
+        let (uris, qualifiers) = self.remote_asset(ctx.digest_config());
+        let found = match client
+            .fetch_blob(uris, qualifiers, declared.algorithm())
+            .await
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                // Falling back to the HEAD request is correct, but a server that can't answer
+                // would silently turn every lookup into one, which should be visible somewhere.
+                buck2_core::soft_error!(
+                    "download_file_asset_fetch_failed",
+                    e.context(format!(
+                        "Remote Asset lookup for `{}` failed; asking the server instead",
+                        self.inner.url
+                    ))
+                );
+                return Ok(None);
+            }
+        };
+        // Content of another digest isn't the content of this download. `declare_from_cas` asks the
+        // CAS for the blob at the size the server gave, as it does for a size from `size_bytes` or
+        // from the HEAD request.
+        if found.hash != declared.to_string() || found.size_in_bytes < 0 {
+            return Ok(None);
+        }
+
+        let metadata = FileMetadata {
+            digest: TrackedFileDigest::new(
+                FileDigest::new(declared, found.size_in_bytes as u64),
+                ctx.digest_config().cas_digest_config(),
+            ),
+            is_executable: self.inner.is_executable,
+        };
+        self.declare_from_cas(ctx, &metadata).await
+    }
+
     /// Declares the output as a CAS download when the CAS already holds the content, which
     /// leaves nothing to fetch from the origin server or to write to disk now. `None` when the
     /// content is not there, is about to expire, or there is no CAS to ask. Asked under
@@ -521,6 +580,54 @@ impl DownloadFileAction {
         (uris, qualifiers)
     }
 
+    /// Declares the output from the CAS when it holds the content of the declared checksum, and
+    /// downloads it from the URL otherwise.
+    async fn declare_or_download(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+    ) -> Result<(ArtifactValue, ActionExecutionKind), ExecuteError> {
+        let client = ctx.http_client();
+        let url = self.url(client);
+        let is_content_based = self.output().get_path().is_content_based_path();
+
+        let metadata = match self.declared_metadata(client, ctx.digest_config()).await {
+            DeclaredMetadata::Known(metadata) => Some(metadata),
+            DeclaredMetadata::Unknown => None,
+            DeclaredMetadata::HeadFailed(e) => {
+                if is_content_based {
+                    return Err(e.into());
+                }
+                // Not a soft error: servers legitimately refuse HEAD, and a server that is
+                // actually down fails the GET that follows.
+                tracing::debug!(
+                    "HEAD request for `{}` failed, downloading instead: {:#}",
+                    url,
+                    e
+                );
+                None
+            }
+        };
+        if metadata.is_none() && is_content_based {
+            return Err(ExecuteError::Error {
+                error: DownloadFileActionError::ContentBasedPathWithoutMetadata(
+                    self.output().get_path().dupe(),
+                )
+                .into(),
+            });
+        }
+
+        Ok(match &metadata {
+            Some(metadata) => match self.declare_from_cas(ctx, metadata).await? {
+                Some(value) => {
+                    self.push_to_asset_api(ctx, metadata).await?;
+                    (value, ActionExecutionKind::Deferred)
+                }
+                None => self.download(ctx, client, url, Some(metadata)).await?,
+            },
+            None => self.download(ctx, client, url, None).await?,
+        })
+    }
+
     /// Execute this action for offline builds (e.g. no network).
     async fn execute_for_offline(
         &self,
@@ -585,45 +692,9 @@ impl Action for DownloadFileAction {
             return self.execute_for_offline(ctx).await.map_err(Into::into);
         }
 
-        let client = ctx.http_client();
-        let url = self.url(client);
-        let is_content_based = self.output().get_path().is_content_based_path();
-
-        let metadata = match self.declared_metadata(client, ctx.digest_config()).await {
-            DeclaredMetadata::Known(metadata) => Some(metadata),
-            DeclaredMetadata::Unknown => None,
-            DeclaredMetadata::HeadFailed(e) => {
-                if is_content_based {
-                    return Err(e.into());
-                }
-                // Not a soft error: servers legitimately refuse HEAD, and a server that is
-                // actually down fails the GET that follows.
-                tracing::debug!(
-                    "HEAD request for `{}` failed, downloading instead: {:#}",
-                    url,
-                    e
-                );
-                None
-            }
-        };
-        if metadata.is_none() && is_content_based {
-            return Err(ExecuteError::Error {
-                error: DownloadFileActionError::ContentBasedPathWithoutMetadata(
-                    self.output().get_path().dupe(),
-                )
-                .into(),
-            });
-        }
-
-        let (value, execution_kind) = match &metadata {
-            Some(metadata) => match self.declare_from_cas(ctx, metadata).await? {
-                Some(value) => {
-                    self.push_to_asset_api(ctx, metadata).await?;
-                    (value, ActionExecutionKind::Deferred)
-                }
-                None => self.download(ctx, client, url, Some(metadata)).await?,
-            },
-            None => self.download(ctx, client, url, None).await?,
+        let (value, execution_kind) = match self.declare_from_asset_api(ctx).await? {
+            Some(value) => (value, ActionExecutionKind::Deferred),
+            None => self.declare_or_download(ctx).await?,
         };
 
         // If we're tracing I/O, get the materializer to copy to the offline cache
