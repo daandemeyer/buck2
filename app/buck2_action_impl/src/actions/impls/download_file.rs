@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use allocative::Allocative;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::actions::Action;
 use buck2_build_api::actions::ActionExecutionCtx;
@@ -23,6 +25,7 @@ use buck2_build_api::actions::execute::action_executor::ActionExecutionMetadata;
 use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_signals::env::WaitingData;
+use buck2_common::cas_digest::CasDigestConfig;
 use buck2_common::cas_digest::RawDigest;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileMetadata;
@@ -154,13 +157,10 @@ impl DownloadFileAction {
         }
     }
 
-    /// Works out what the downloaded file's metadata will be without downloading it.
-    async fn declared_metadata(
-        &self,
-        client: &HttpClient,
-        digest_config: DigestConfig,
-    ) -> DeclaredMetadata {
-        let digest = if digest_config.cas_digest_config().allows_sha1() {
+    /// The declared checksum that serves as the CAS digest of the file: the SHA1 checksum when
+    /// the CAS allows SHA1, or else the SHA256 checksum when the CAS allows SHA256.
+    fn declared_digest(&self, digest_config: DigestConfig) -> Option<RawDigest> {
+        if digest_config.cas_digest_config().allows_sha1() {
             self.inner
                 .checksum
                 .sha1()
@@ -172,9 +172,16 @@ impl DownloadFileAction {
                 .and_then(|sha256| RawDigest::parse_sha256(sha256.as_bytes()).ok())
         } else {
             None
-        };
+        }
+    }
 
-        let digest = match digest {
+    /// Works out what the downloaded file's metadata will be without downloading it.
+    async fn declared_metadata(
+        &self,
+        client: &HttpClient,
+        digest_config: DigestConfig,
+    ) -> DeclaredMetadata {
+        let digest = match self.declared_digest(digest_config) {
             Some(digest) => digest,
             None => return DeclaredMetadata::Unknown,
         };
@@ -390,13 +397,14 @@ impl DownloadFileAction {
         // from it. The digest the download computed is under the digest config's preferred
         // algorithm, which need not be the checksum's, so it only stands in when nothing was
         // declared.
-        let value = match metadata {
-            Some(metadata) => ArtifactValue::file(metadata.dupe()),
-            None => ArtifactValue::file(FileMetadata {
+        let file = match metadata {
+            Some(metadata) => metadata.dupe(),
+            None => FileMetadata {
                 digest,
                 is_executable: self.inner.is_executable,
-            }),
+            },
         };
+        let value = ArtifactValue::file(file.dupe());
         materializer
             .declare_existing(
                 &output_lease,
@@ -407,22 +415,27 @@ impl DownloadFileAction {
             )
             .await?;
 
-        if let Some(metadata) = metadata {
-            self.upload_to_cas(ctx, &path, metadata).await?;
+        // Without a declared checksum that serves as the CAS digest, the CAS lookup can't find
+        // the file. The upload is then only useful for the push, which needs the file in the CAS.
+        if (metadata.is_some() || self.pushes_to_asset_api(ctx)?)
+            && self.upload_to_cas(ctx, &path, &file).await?
+        {
+            self.push_to_asset_api(ctx, &file).await?;
         }
 
         Ok((value, ActionExecutionKind::Simple))
     }
 
-    /// Lets the probe in `declare_from_cas` find the file on other machines.
+    /// Lets the probe in `declare_from_cas` find the file on other machines. Returns whether the
+    /// CAS holds the file afterwards.
     async fn upload_to_cas(
         &self,
         ctx: &dyn ActionExecutionCtx,
         path: &ProjectRelativePath,
         metadata: &FileMetadata,
-    ) -> buck2_error::Result<()> {
+    ) -> buck2_error::Result<bool> {
         if !ctx.run_action_knobs().upload_downloads_to_cas || !ctx.cas_configured() {
-            return Ok(());
+            return Ok(false);
         }
         let file = NamedDigest {
             name: ctx
@@ -444,8 +457,68 @@ impl DownloadFileAction {
                 "download_file_cas_upload_failed",
                 e.context(format!("CAS upload for `{}` failed", metadata.digest))
             );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Whether this download is pushed to the Remote Asset API. A push is a write to the cache,
+    /// so it follows the same knob as the upload.
+    fn pushes_to_asset_api(&self, ctx: &dyn ActionExecutionCtx) -> buck2_error::Result<bool> {
+        Ok(ctx.run_action_knobs().upload_downloads_to_cas
+            && ctx.cas_configured()
+            && ctx
+                .re_client()
+                .with_use_case(ctx.invocation_re_use_case())
+                .has_remote_asset_api()?)
+    }
+
+    /// Lets a server tell the file, which must be in the CAS already, apart from action outputs.
+    async fn push_to_asset_api(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+        metadata: &FileMetadata,
+    ) -> buck2_error::Result<()> {
+        if !self.pushes_to_asset_api(ctx)? {
+            return Ok(());
+        }
+        let digest = metadata.digest.data();
+        let (uris, qualifiers) = self.remote_asset(ctx.digest_config());
+        if let Err(e) = ctx
+            .re_client()
+            .with_use_case(ctx.invocation_re_use_case())
+            .push_blob(
+                uris,
+                qualifiers,
+                digest.to_re(),
+                digest.raw_digest().algorithm(),
+            )
+            .await
+        {
+            buck2_core::soft_error!(
+                "download_file_asset_push_failed",
+                e.context(format!(
+                    "Remote Asset push for `{}` failed",
+                    metadata.digest
+                ))
+            );
         }
         Ok(())
+    }
+
+    /// The URLs and qualifiers that the Remote Asset API knows this download by.
+    fn remote_asset(&self, digest_config: DigestConfig) -> (Vec<String>, Vec<(String, String)>) {
+        let uris = std::iter::once(&self.inner.url)
+            .chain(&self.inner.vpnless_url)
+            .map(|url| url.to_string())
+            .collect();
+        let (algorithm, checksum) =
+            asset_checksum(&self.inner.checksum, digest_config.cas_digest_config());
+        let qualifiers = vec![(
+            "checksum.sri".to_owned(),
+            subresource_integrity(algorithm, checksum),
+        )];
+        (uris, qualifiers)
     }
 
     /// Execute this action for offline builds (e.g. no network).
@@ -544,7 +617,10 @@ impl Action for DownloadFileAction {
 
         let (value, execution_kind) = match &metadata {
             Some(metadata) => match self.declare_from_cas(ctx, metadata).await? {
-                Some(value) => (value, ActionExecutionKind::Deferred),
+                Some(value) => {
+                    self.push_to_asset_api(ctx, metadata).await?;
+                    (value, ActionExecutionKind::Deferred)
+                }
                 None => self.download(ctx, client, url, Some(metadata)).await?,
             },
             None => self.download(ctx, client, url, None).await?,
@@ -571,10 +647,64 @@ impl Action for DownloadFileAction {
     }
 }
 
+/// The checksum that the `checksum.sri` qualifier of a download holds. Qualifier names must be
+/// unique in the Remote Asset API, so the qualifier holds one checksum. It is the checksum that
+/// serves as the CAS digest (`DownloadFileAction::declared_digest`) when there is one, because
+/// every path that pushes the file has checked that checksum: a download checks every declared
+/// checksum, but a file from the CAS is known only by its CAS digest. Without such a checksum,
+/// only a download pushes the file, and the qualifier holds the strongest declared checksum.
+fn asset_checksum(checksum: &Checksum, cas_digest_config: CasDigestConfig) -> (&'static str, &str) {
+    match checksum {
+        Checksum::Sha1(sha1) | Checksum::Both { sha1, .. } if cas_digest_config.allows_sha1() => {
+            ("sha1", sha1)
+        }
+        Checksum::Sha256(sha256) | Checksum::Both { sha256, .. } => ("sha256", sha256),
+        Checksum::Sha1(sha1) => ("sha1", sha1),
+    }
+}
+
+/// The Subresource Integrity string of a hex `checksum` of `algorithm`.
+fn subresource_integrity(algorithm: &str, checksum: &str) -> String {
+    // `Checksum::new` accepts only hex digits.
+    let bytes = hex::decode(checksum.as_bytes()).expect("a checksum is hex");
+    format!("{algorithm}-{}", STANDARD.encode(bytes))
+}
+
 #[cfg(test)]
 mod tests {
+    use buck2_common::cas_digest::testing;
+    use buck2_execute::materialize::http::Checksum;
+
+    use super::asset_checksum;
+    use super::subresource_integrity;
+
+    const SHA1_OF_FOO: &str = "0beec7b5ea3f0fdbc95d0dd47f3c5bc275da8a33";
+    const SHA256_OF_FOO: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+
     // TODO: This needs proper tests, but right now it's kind of a pain to get the
     //       action framework up and running to test actions
     #[test]
     fn downloads_file() {}
+
+    #[test]
+    fn test_asset_checksum_is_the_cas_digest_or_the_strongest() -> buck2_error::Result<()> {
+        // The qualifier holds the checksum that serves as the CAS digest: SHA1 on a CAS that
+        // allows SHA1, SHA256 on a SHA256 CAS. On a BLAKE3 CAS no checksum serves as the CAS
+        // digest, and the qualifier holds the SHA256 checksum, or the SHA1 checksum when that is
+        // the only one. The string is the algorithm and the base64 of the raw checksum.
+        let both = Checksum::new(Some(SHA1_OF_FOO), Some(SHA256_OF_FOO))?;
+        let only_sha1 = Checksum::new(Some(SHA1_OF_FOO), None)?;
+        let sri = |checksum, config| {
+            let (algorithm, hex) = asset_checksum(checksum, config);
+            subresource_integrity(algorithm, hex)
+        };
+        let sha1_sri = "sha1-C+7Hteo/D9vJXQ3UfzxbwnXaijM=";
+        let sha256_sri = "sha256-LCa0a2j/xo/5m0U8HTBBNBNCLXBkg7+g+YpeiGJm564=";
+
+        assert_eq!(sri(&both, testing::sha1()), sha1_sri);
+        assert_eq!(sri(&both, testing::sha256()), sha256_sri);
+        assert_eq!(sri(&both, testing::blake3()), sha256_sri);
+        assert_eq!(sri(&only_sha1, testing::blake3()), sha1_sri);
+        Ok(())
+    }
 }

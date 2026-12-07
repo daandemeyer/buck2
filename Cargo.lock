@@ -879,6 +879,7 @@ version = "0.1.0"
 dependencies = [
  "allocative",
  "async-trait",
+ "base64 0.23.1",
  "blake3",
  "buck2_action_metadata_proto",
  "buck2_artifact",

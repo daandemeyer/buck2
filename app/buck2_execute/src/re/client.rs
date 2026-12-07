@@ -21,6 +21,7 @@ use anyhow::Context;
 use buck2_common::cas_digest::CasDigestConfig;
 #[cfg(not(fbcode_build))]
 use buck2_common::cas_digest::DigestAlgorithm;
+use buck2_common::cas_digest::DigestAlgorithmFamily;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::MetaInternalExtraParams;
@@ -574,6 +575,22 @@ impl RemoteExecutionClient {
                 .data
                 .client
                 .get_digests_ttl(digests, metadata, is_for_upload))
+            .await
+    }
+
+    /// Associates `digest`, which must be in the CAS already, with `uris` and `qualifiers` in the
+    /// Remote Asset API.
+    pub async fn push_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest: TDigest,
+        digest_algorithm: DigestAlgorithmFamily,
+        metadata: &RemoteExecutionMetadata,
+    ) -> buck2_error::Result<()> {
+        self.data
+            .client
+            .push_blob(uris, qualifiers, digest, digest_algorithm, metadata)
             .await
     }
 
@@ -2203,6 +2220,43 @@ impl RemoteExecutionClientImpl {
         )
     }
 
+    async fn push_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest: TDigest,
+        digest_algorithm: DigestAlgorithmFamily,
+        metadata: &RemoteExecutionMetadata,
+    ) -> buck2_error::Result<()> {
+        #[cfg(fbcode_build)]
+        {
+            let _unused = (uris, qualifiers, digest, digest_algorithm, metadata);
+            Err(buck2_error::internal_error!(
+                "The RE client has no Remote Asset API"
+            ))
+        }
+        #[cfg(not(fbcode_build))]
+        {
+            let digest_function = Some(remote_asset_digest_function(digest_algorithm)?);
+            with_error_handler(
+                "push_blob",
+                self.get_session_id(),
+                self.client()
+                    .push_blob(
+                        metadata,
+                        RE::PushBlobRequest {
+                            uris,
+                            qualifiers,
+                            digest,
+                            digest_function,
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+            )
+        }
+    }
+
     async fn extend_digest_ttl(
         &self,
         digests: Vec<TDigest>,
@@ -2330,6 +2384,22 @@ fn chunks<T>(v: Vec<T>, chunk_size: usize) -> impl ExactSizeIterator<Item = Vec<
         .collect::<Vec<_>>();
 
     Either::Right(chunks.into_iter())
+}
+
+/// The REAPI digest function of the `digest_algorithm` family. REAPI has none for keyed BLAKE3.
+#[cfg(not(fbcode_build))]
+fn remote_asset_digest_function(
+    digest_algorithm: DigestAlgorithmFamily,
+) -> buck2_error::Result<RE::DigestFunction> {
+    match digest_algorithm {
+        DigestAlgorithmFamily::Sha1 => Ok(RE::DigestFunction::Sha1),
+        DigestAlgorithmFamily::Sha256 => Ok(RE::DigestFunction::Sha256),
+        DigestAlgorithmFamily::Blake3 => Ok(RE::DigestFunction::Blake3),
+        DigestAlgorithmFamily::Blake3Keyed => Err(buck2_error!(
+            buck2_error::ErrorTag::Input,
+            "The Remote Asset API has no digest function for keyed BLAKE3"
+        )),
+    }
 }
 
 #[cfg(test)]

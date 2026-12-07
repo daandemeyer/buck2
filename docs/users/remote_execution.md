@@ -21,9 +21,14 @@ Configuration for remote execution can be found under `[buck2_re_client]` in
 
 Keys supported include:
 
+- `address` - the default for `engine_address`, `action_cache_address` and
+  `cas_address`.
 - `engine_address` - address to your RE's engine.
 - `action_cache_address` - address to your action cache endpoint.
 - `cas_address` - address to your content-addressable storage (CAS) endpoint.
+- `asset_address` - address to your
+  [Remote Asset API](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/asset/v1/remote_asset.proto)
+  endpoint. Unlike the other addresses, it doesn't default to `address`.
 - `tls_ca_certs` - path to a CA certificates bundle. This must be PEM-encoded.
   If none is set, a default bundle will be used. This path contains environment
   variables using shell interpolation syntax (i.e. $VAR). They will be
@@ -58,6 +63,16 @@ then get these files from the CAS instead of the URL. Buck2 uploads a file only
 if it has a SHA1 or SHA256 checksum that the CAS digest algorithms allow, and
 its size is known from `size_bytes` or from the server. `--no-remote-cache`
 disables the upload, unless you also give `--write-to-cache-anyway`.
+
+When `upload_downloads_to_cas` is enabled and `asset_address` is set, Buck2
+also pushes each file that it uploads or finds in the CAS to the Remote Asset
+API, under its URLs and a `checksum.sri` qualifier. The server then knows which
+blobs are downloaded files and can keep them longer than action outputs. A push
+needs the file in the CAS, so Buck2 then also uploads a file whose checksum
+isn't of a CAS digest algorithm, under the digest that it computes during the
+download. The qualifier holds the checksum that serves as the CAS digest. When
+there is none, it holds the SHA256 checksum, or the SHA1 checksum when there is
+no SHA256 checksum.
 
 ## RE platform configuration
 

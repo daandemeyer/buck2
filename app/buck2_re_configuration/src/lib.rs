@@ -27,6 +27,8 @@ pub trait RemoteExecutionStaticMetadataImpl: Sized {
     /// The `[buck2_re_client]` keys of the addresses that the RE client needs and the
     /// configuration has no value for. No client can be created while there are any.
     fn missing_addresses(&self) -> Vec<&'static str>;
+    /// Whether there is a Remote Asset API to talk to.
+    fn remote_asset_configured(&self) -> bool;
     fn cas_semaphore_size(&self) -> usize;
     fn exec_semaphore_size(&self) -> usize;
     fn action_cache_semaphore_size(&self) -> usize;
@@ -398,6 +400,11 @@ mod fbcode {
             Vec::new()
         }
 
+        fn remote_asset_configured(&self) -> bool {
+            // The internal RE client has no Remote Asset API.
+            false
+        }
+
         fn cas_semaphore_size(&self) -> usize {
             self.cas_connection_count as usize * 30
         }
@@ -453,6 +460,10 @@ mod not_fbcode {
                 address.as_deref().is_none_or(str::is_empty).then_some(key)
             })
             .collect()
+        }
+
+        fn remote_asset_configured(&self) -> bool {
+            self.0.asset_address.is_some()
         }
 
         fn cas_semaphore_size(&self) -> usize {
