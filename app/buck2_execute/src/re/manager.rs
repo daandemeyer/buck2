@@ -471,6 +471,20 @@ impl ManagedRemoteExecutionClient {
             .remote_asset_configured())
     }
 
+    /// See [`RemoteExecutionClient::fetch_blob`].
+    pub async fn fetch_blob(
+        &self,
+        uris: Vec<String>,
+        qualifiers: Vec<(String, String)>,
+        digest_algorithm: DigestAlgorithmFamily,
+    ) -> buck2_error::Result<Option<TDigest>> {
+        self.lock()?
+            .get()
+            .await?
+            .fetch_blob(uris, qualifiers, digest_algorithm, &self.no_action_metadata)
+            .await
+    }
+
     /// See [`RemoteExecutionClient::push_blob`].
     pub async fn push_blob(
         &self,
