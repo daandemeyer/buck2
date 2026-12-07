@@ -39,6 +39,9 @@ use futures::stream::StreamExt;
 use futures::stream::TryStreamExt;
 use lru::LruCache;
 use prost::Message;
+use re_grpc_proto::build::bazel::remote::asset::v1::Qualifier;
+use re_grpc_proto::build::bazel::remote::asset::v1::fetch_client::FetchClient;
+use re_grpc_proto::build::bazel::remote::asset::v1::push_client::PushClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::ActionResult;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsResponse;
@@ -64,6 +67,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_reque
 use re_grpc_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::compressor;
 use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
+use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
 use re_grpc_proto::google::bytestream::ReadRequest;
@@ -115,6 +119,30 @@ fn tdigest_from(digest: Digest) -> TDigest {
         size_in_bytes: digest.size_bytes,
         ..Default::default()
     }
+}
+
+/// How long a Remote Asset API call may take, retries included. A server may download the asset
+/// of a `FetchBlob` from its origin, and an unreachable `asset_address` costs several connection
+/// timeouts. Bazel bounds the same calls with `--remote_timeout`, which defaults to 60 seconds.
+const REMOTE_ASSET_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn with_remote_asset_timeout<T>(
+    rpc: &str,
+    call: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(REMOTE_ASSET_TIMEOUT, call)
+        .await
+        .map_err(|_| anyhow::anyhow!("{rpc} took longer than {REMOTE_ASSET_TIMEOUT:?}"))?
+}
+
+fn to_qualifiers(qualifiers: &[(String, String)]) -> Vec<Qualifier> {
+    qualifiers
+        .iter()
+        .map(|(name, value)| Qualifier {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
 }
 
 fn tstatus_ok() -> TStatus {
@@ -326,6 +354,7 @@ impl REClientBuilder {
             .action_cache_address
             .clone()
             .context("No action cache address")?;
+        let asset_address = opts.asset_address.clone();
 
         // Create connection pool
         let min_connections = opts.min_connections.unwrap_or(1).max(1);
@@ -358,6 +387,7 @@ impl REClientBuilder {
             cas_address,
             engine_address.clone(),
             action_cache_address,
+            asset_address,
         ))
     }
 
@@ -568,6 +598,7 @@ pub struct REClient {
     cas_address: String,
     engine_address: String,
     action_cache_address: String,
+    asset_address: Option<String>,
 }
 
 impl Drop for REClient {
@@ -1081,6 +1112,7 @@ impl REClient {
         cas_address: String,
         engine_address: String,
         action_cache_address: String,
+        asset_address: Option<String>,
     ) -> Self {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
@@ -1099,6 +1131,7 @@ impl REClient {
             cas_address,
             engine_address,
             action_cache_address,
+            asset_address,
         }
     }
 
@@ -1496,6 +1529,116 @@ impl REClient {
         Err(anyhow::anyhow!("Not implemented (RE extend_digest_ttl)"))
     }
 
+    /// Looks up the blob that the Remote Asset API associates with `request.uris` and
+    /// `request.qualifiers`. Returns `None` when the server doesn't know the asset.
+    pub async fn fetch_blob(
+        &self,
+        metadata: &RemoteExecutionMetadata,
+        request: FetchBlobRequest,
+    ) -> anyhow::Result<Option<TDigest>> {
+        let qualifiers = to_qualifiers(&request.qualifiers);
+        let response = with_remote_asset_timeout(
+            "FetchBlob",
+            retry(|| async {
+                let response = self
+                    .fetch_client()
+                    .await?
+                    .fetch_blob(with_re_metadata(
+                        self.names.fetch_blob(
+                            request.uris.clone(),
+                            qualifiers.clone(),
+                            request.digest_function,
+                            REMOTE_ASSET_TIMEOUT,
+                        ),
+                        metadata,
+                        self.runtime_opts.use_fbcode_metadata,
+                    ))
+                    .await;
+                match response {
+                    Ok(response) => Ok(Some(response.into_inner())),
+                    // The spec puts NOT_FOUND into the response status, but some servers fail
+                    // the RPC with it instead.
+                    Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+                    Err(status) => Err(anyhow::Error::from(status).context("FetchBlob failed")),
+                }
+            }),
+        )
+        .await?;
+        let Some(response) = response else {
+            return Ok(None);
+        };
+
+        let status = response.status.unwrap_or_default();
+        if status.code == Code::NotFound as i32 {
+            return Ok(None);
+        }
+        if status.code != Code::Ok as i32 {
+            return Err(anyhow::anyhow!(
+                "FetchBlob for `{}` failed with code {}: {}",
+                response.uri,
+                status.code,
+                status.message
+            ));
+        }
+        // The spec says that a client should assume SHA256 when the server leaves the digest
+        // function unset.
+        let answered = match response.digest_function {
+            0 => digest_function::Value::Sha256,
+            value => digest_function::Value::try_from(value).map_err(|_| {
+                anyhow::anyhow!(
+                    "FetchBlob for `{}` returned the unknown digest function {}",
+                    response.uri,
+                    value
+                )
+            })?,
+        };
+        if let Some(asked) = request.digest_function
+            && answered != asked.to_grpc()
+        {
+            return Err(anyhow::anyhow!(
+                "FetchBlob for `{}` returned a {} digest instead of a {} digest",
+                response.uri,
+                answered.as_str_name(),
+                asked.to_grpc().as_str_name()
+            ));
+        }
+        let digest = response
+            .blob_digest
+            .context("FetchBlob succeeded without a blob digest")?;
+        Ok(Some(tdigest_from(digest)))
+    }
+
+    /// Associates `request.digest` with `request.uris` and `request.qualifiers` in the Remote
+    /// Asset API.
+    pub async fn push_blob(
+        &self,
+        metadata: &RemoteExecutionMetadata,
+        request: PushBlobRequest,
+    ) -> anyhow::Result<()> {
+        let qualifiers = to_qualifiers(&request.qualifiers);
+        with_remote_asset_timeout(
+            "PushBlob",
+            retry(|| async {
+                self.push_client()
+                    .await?
+                    .push_blob(with_re_metadata(
+                        self.names.push_blob(
+                            request.uris.clone(),
+                            qualifiers.clone(),
+                            &request.digest,
+                            request.digest_function,
+                        ),
+                        metadata,
+                        self.runtime_opts.use_fbcode_metadata,
+                    ))
+                    .await
+                    .context("PushBlob failed")?;
+                Ok(())
+            }),
+        )
+        .await
+    }
+
     pub fn get_execution_client(&self) -> &Self {
         self
     }
@@ -1525,6 +1668,29 @@ impl REClient {
             ByteStreamClient::new(InterceptedService::new(channel, self.interceptor.dupe()))
                 .max_decoding_message_size(self.max_decoding_msg_size),
         )
+    }
+
+    async fn asset_channel(&self) -> anyhow::Result<PooledChannel> {
+        let address = self
+            .asset_address
+            .as_ref()
+            .context("No remote asset address (`buck2_re_client.asset_address`)")?;
+        self.pool.get(address).await
+    }
+
+    async fn fetch_client(&self) -> anyhow::Result<FetchClient<GrpcService>> {
+        Ok(FetchClient::new(InterceptedService::new(
+            self.asset_channel().await?,
+            self.interceptor.dupe(),
+        ))
+        .max_decoding_message_size(self.max_decoding_msg_size))
+    }
+
+    async fn push_client(&self) -> anyhow::Result<PushClient<GrpcService>> {
+        Ok(PushClient::new(InterceptedService::new(
+            self.asset_channel().await?,
+            self.interceptor.dupe(),
+        )))
     }
 
     async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
@@ -4207,6 +4373,323 @@ mod tests {
         assert_eq!(substitute_env_vars_impl("foo", getter).unwrap(), "foo");
         assert_eq!(substitute_env_vars_impl("FOO", getter).unwrap(), "FOO");
         assert!(substitute_env_vars_impl("$FOO$BAZ", getter).is_err());
+    }
+
+    use re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobRequest as GFetchBlobRequest;
+    use re_grpc_proto::build::bazel::remote::asset::v1::PushBlobRequest as GPushBlobRequest;
+
+    use crate::digest::DigestFunction;
+
+    /// A Remote Asset API server that answers `FetchBlob` with what `PushBlob` stored for the
+    /// same URIs and qualifiers.
+    #[derive(Clone, Default)]
+    struct FakeAssets {
+        pushed: Arc<Mutex<Vec<GPushBlobRequest>>>,
+        /// Overrides the digest function of a `FetchBlob` answer.
+        answer_digest_function: Option<i32>,
+        /// Answers every `FetchBlob` with this instead of looking up the pushed blobs.
+        scripted_fetch: Option<
+            Arc<
+                dyn Fn() -> Result<
+                        re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobResponse,
+                        tonic::Status,
+                    > + Send
+                    + Sync,
+            >,
+        >,
+    }
+
+    #[tonic::async_trait]
+    impl re_grpc_proto::build::bazel::remote::asset::v1::fetch_server::Fetch for FakeAssets {
+        async fn fetch_blob(
+            &self,
+            request: tonic::Request<GFetchBlobRequest>,
+        ) -> Result<
+            tonic::Response<re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobResponse>,
+            tonic::Status,
+        > {
+            use re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobResponse;
+
+            if let Some(scripted) = &self.scripted_fetch {
+                return scripted().map(tonic::Response::new);
+            }
+            let request = request.into_inner();
+            let pushed = self.pushed.lock().unwrap();
+            let found = pushed
+                .iter()
+                .find(|p| p.uris == request.uris && p.qualifiers == request.qualifiers);
+            Ok(tonic::Response::new(match found {
+                Some(push) => FetchBlobResponse {
+                    uri: request.uris[0].clone(),
+                    blob_digest: push.blob_digest.clone(),
+                    digest_function: self.answer_digest_function.unwrap_or(push.digest_function),
+                    ..Default::default()
+                },
+                None => FetchBlobResponse {
+                    status: Some(Status {
+                        code: Code::NotFound as i32,
+                        ..Default::default()
+                    }),
+                    uri: request.uris[0].clone(),
+                    ..Default::default()
+                },
+            }))
+        }
+
+        async fn fetch_directory(
+            &self,
+            _request: tonic::Request<
+                re_grpc_proto::build::bazel::remote::asset::v1::FetchDirectoryRequest,
+            >,
+        ) -> Result<
+            tonic::Response<re_grpc_proto::build::bazel::remote::asset::v1::FetchDirectoryResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("FetchDirectory"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl re_grpc_proto::build::bazel::remote::asset::v1::push_server::Push for FakeAssets {
+        async fn push_blob(
+            &self,
+            request: tonic::Request<GPushBlobRequest>,
+        ) -> Result<
+            tonic::Response<re_grpc_proto::build::bazel::remote::asset::v1::PushBlobResponse>,
+            tonic::Status,
+        > {
+            self.pushed.lock().unwrap().push(request.into_inner());
+            Ok(tonic::Response::new(Default::default()))
+        }
+
+        async fn push_directory(
+            &self,
+            _request: tonic::Request<
+                re_grpc_proto::build::bazel::remote::asset::v1::PushDirectoryRequest,
+            >,
+        ) -> Result<
+            tonic::Response<re_grpc_proto::build::bazel::remote::asset::v1::PushDirectoryResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("PushDirectory"))
+        }
+    }
+
+    /// Serves `assets` on a local port and returns a client whose only address is that port.
+    async fn client_for(assets: FakeAssets) -> anyhow::Result<REClient> {
+        use re_grpc_proto::build::bazel::remote::asset::v1::fetch_server::FetchServer;
+        use re_grpc_proto::build::bazel::remote::asset::v1::push_server::PushServer;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = format!("grpc://{}", listener.local_addr()?);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FetchServer::new(assets.clone()))
+                .add_service(PushServer::new(assets))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        REClientBuilder::build_and_connect(
+            &Buck2OssReConfiguration {
+                cas_address: Some(address.clone()),
+                engine_address: Some(address.clone()),
+                action_cache_address: Some(address.clone()),
+                asset_address: Some(address),
+                tls: false,
+                capabilities: Some(false),
+                ..Default::default()
+            },
+            DigestFunctions::new([DigestFunction::Sha256, DigestFunction::Blake3]),
+        )
+        .await
+    }
+
+    fn asset(qualifier: &str) -> (Vec<String>, Vec<(String, String)>) {
+        (
+            vec!["https://example.com/file".to_owned()],
+            vec![("checksum.sri".to_owned(), qualifier.to_owned())],
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_finds_what_push_blob_associated() -> anyhow::Result<()> {
+        // A blob that PushBlob associates with a URI and qualifiers is found by FetchBlob with
+        // the same URI and qualifiers. FetchBlob with other qualifiers finds nothing, which the
+        // client returns as `None` rather than an error.
+        let client = client_for(FakeAssets::default()).await?;
+        let metadata = RemoteExecutionMetadata::default();
+        let digest = TDigest {
+            hash: "a".repeat(64),
+            size_in_bytes: 3,
+            ..Default::default()
+        };
+        let (uris, qualifiers) = asset("sha256-pushed");
+        client
+            .push_blob(
+                &metadata,
+                PushBlobRequest {
+                    uris: uris.clone(),
+                    qualifiers: qualifiers.clone(),
+                    digest: digest.clone(),
+                    digest_function: Some(DigestFunction::Blake3),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Look the blob up with the qualifiers it was pushed with.
+        let found = client
+            .fetch_blob(
+                &metadata,
+                FetchBlobRequest {
+                    uris,
+                    qualifiers,
+                    digest_function: Some(DigestFunction::Blake3),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(found, Some(digest));
+
+        // Look the blob up with another checksum.
+        let (uris, qualifiers) = asset("sha256-other");
+        let found = client
+            .fetch_blob(
+                &metadata,
+                FetchBlobRequest {
+                    uris,
+                    qualifiers,
+                    digest_function: Some(DigestFunction::Blake3),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(found, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_refuses_a_digest_of_another_function() -> anyhow::Result<()> {
+        // A SHA256 and a BLAKE3 digest have the same length, so the client can't tell them
+        // apart by their hash. FetchBlob fails when the server answers with another digest
+        // function than the one the client asked for. Push a BLAKE3 digest to a server that
+        // answers without a digest function, which means SHA256, and check that the lookup
+        // fails.
+        let client = client_for(FakeAssets {
+            answer_digest_function: Some(0),
+            ..Default::default()
+        })
+        .await?;
+        let metadata = RemoteExecutionMetadata::default();
+        let (uris, qualifiers) = asset("sha256-pushed");
+        client
+            .push_blob(
+                &metadata,
+                PushBlobRequest {
+                    uris: uris.clone(),
+                    qualifiers: qualifiers.clone(),
+                    digest: TDigest {
+                        hash: "a".repeat(64),
+                        size_in_bytes: 3,
+                        ..Default::default()
+                    },
+                    digest_function: Some(DigestFunction::Blake3),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let err = client
+            .fetch_blob(
+                &metadata,
+                FetchBlobRequest {
+                    uris,
+                    qualifiers,
+                    digest_function: Some(DigestFunction::Blake3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("returned a SHA256 digest"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_maps_the_answers_of_a_server() -> anyhow::Result<()> {
+        // FetchBlob returns `None` for NOT_FOUND, whether the server fails the RPC with it or
+        // puts it into the response status. It fails for any other status, for an OK answer
+        // without a digest and for a digest function the client doesn't know. Script each of
+        // these answers and check what fetch_blob returns.
+        use re_grpc_proto::build::bazel::remote::asset::v1::FetchBlobResponse;
+
+        async fn fetch(
+            answer: impl Fn() -> Result<FetchBlobResponse, tonic::Status> + Send + Sync + 'static,
+        ) -> anyhow::Result<Option<TDigest>> {
+            let client = client_for(FakeAssets {
+                scripted_fetch: Some(Arc::new(answer)),
+                ..Default::default()
+            })
+            .await?;
+            let (uris, qualifiers) = asset("sha256-scripted");
+            client
+                .fetch_blob(
+                    &RemoteExecutionMetadata::default(),
+                    FetchBlobRequest {
+                        uris,
+                        qualifiers,
+                        digest_function: Some(DigestFunction::Sha256),
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+
+        // The server fails the RPC with NOT_FOUND.
+        let found = fetch(|| Err(tonic::Status::not_found("unknown asset"))).await?;
+        assert_eq!(found, None);
+
+        // The server answers with another status than OK or NOT_FOUND.
+        let err = fetch(|| {
+            Ok(FetchBlobResponse {
+                status: Some(Status {
+                    code: Code::PermissionDenied as i32,
+                    message: "origin refused".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("origin refused"), "{err:#}");
+
+        // The server answers OK without a digest.
+        let err = fetch(|| Ok(FetchBlobResponse::default()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without a blob digest"), "{err:#}");
+
+        // The server answers with a digest function that doesn't exist.
+        let err = fetch(|| {
+            Ok(FetchBlobResponse {
+                digest_function: 1000,
+                blob_digest: Some(Digest {
+                    hash: "a".repeat(64),
+                    size_bytes: 3,
+                }),
+                ..Default::default()
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown digest function"),
+            "{err:#}"
+        );
+        Ok(())
     }
 }
 
