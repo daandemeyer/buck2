@@ -74,10 +74,15 @@ download. The qualifier holds the checksum that serves as the CAS digest. When
 there is none, it holds the SHA256 checksum, or the SHA1 checksum when there is
 no SHA256 checksum.
 
-When `asset_address` is set and a download has no `size_bytes`, Buck2 asks the
-Remote Asset API for the size instead of sending a HEAD request to the URL. It
-does so only when the checksum serves as the CAS digest, and it uses the answer
-only when it names that digest and the CAS holds the file.
+When `asset_address` is set, Buck2 also asks the Remote Asset API for a download
+before it fetches the URL. A download with `size_bytes` is asked for after the
+CAS lacks the file and it isn't on disk from an earlier build, because the
+server may fetch the file into the CAS from elsewhere. A download without
+`size_bytes` is asked for first, and the answer replaces the HEAD request to the
+URL for the size. Buck2 asks only when the checksum serves as the CAS digest,
+and it uses the answer only when it names that digest at the declared size, if
+any, and the CAS holds the file. Buck2 doesn't push a file that the Remote Asset
+API answered for.
 
 ## RE platform configuration
 
