@@ -50,6 +50,7 @@ use buck2_execute::materialize::http::http_head;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::materialize::materializer::HeldContent;
+use buck2_execute::materialize::materializer::WriteLease;
 use buck2_execute::re::presence::NegativeCache;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_http::HttpClient;
@@ -253,15 +254,17 @@ impl DownloadFileAction {
         )
     }
 
-    /// The output's value when `size_bytes` isn't declared, the Remote Asset API knows the size
-    /// of the content of the declared checksum that serves as the CAS digest, and the CAS holds
-    /// the content. That spares the HEAD request for the size. `None` in every other case,
-    /// including when the server can't answer.
+    /// The output's value when the Remote Asset API knows the content of the declared checksum
+    /// that serves as the CAS digest, at `size` when that is known, and the CAS holds the content.
+    /// A server may put content into the CAS that it fetched elsewhere, so this can succeed after
+    /// `value_from_cas` found the content missing. Without a `size`, it also spares the HEAD
+    /// request for the size. `None` in every other case, including when the server can't answer.
     async fn value_from_asset_api(
         &self,
         ctx: &dyn ActionExecutionCtx,
+        size: Option<u64>,
     ) -> buck2_error::Result<Option<ArtifactValue>> {
-        if self.inner.size_bytes.is_some() || !ctx.cas_configured() {
+        if !ctx.cas_configured() {
             return Ok(None);
         }
         let client = ctx.re_client().with_use_case(ctx.invocation_re_use_case());
@@ -283,12 +286,13 @@ impl DownloadFileAction {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(e) => {
-                // Falling back to the HEAD request is correct, but a server that can't answer
-                // would silently turn every lookup into one, which should be visible somewhere.
+                // Falling back to the URL is correct, but a server that can't answer would
+                // silently turn every lookup into a request to the URL, which should be visible
+                // somewhere.
                 buck2_core::soft_error!(
                     "download_file_asset_fetch_failed",
                     e.context(format!(
-                        "Remote Asset lookup for `{}` failed; asking the server instead",
+                        "Remote Asset lookup for `{}` failed; asking the URL instead",
                         self.inner.url
                     ))
                 );
@@ -298,7 +302,10 @@ impl DownloadFileAction {
         // Content of another digest isn't the content of this download. `value_from_cas` asks the
         // CAS for the blob at the size the server gave, as it does for a size from `size_bytes` or
         // from the HEAD request.
-        if found.hash != declared.to_string() || found.size_in_bytes < 0 {
+        if found.hash != declared.to_string()
+            || found.size_in_bytes < 0
+            || size.is_some_and(|size| size != found.size_in_bytes as u64)
+        {
             return Ok(None);
         }
 
@@ -309,7 +316,10 @@ impl DownloadFileAction {
             ),
             is_executable: self.inner.is_executable,
         };
-        self.value_from_cas(ctx, &metadata).await
+        // The server just reported the content in the CAS, so a miss from the negative cache would
+        // be stale.
+        self.value_from_cas(ctx, &metadata, NegativeCache::Bypassed)
+            .await
     }
 
     /// The output's value when the CAS already holds the content, which
@@ -321,6 +331,7 @@ impl DownloadFileAction {
         &self,
         ctx: &dyn ActionExecutionCtx,
         metadata: &FileMetadata,
+        negative_cache: NegativeCache,
     ) -> buck2_error::Result<Option<ArtifactValue>> {
         if !ctx.cas_configured() {
             return Ok(None);
@@ -340,11 +351,10 @@ impl DownloadFileAction {
             return Ok(None);
         }
 
-        // A stale miss only costs the download that would otherwise have been skipped.
         let expiration = match ctx
             .re_client()
             .with_use_case(use_case)
-            .check_presence(vec![metadata.digest.dupe()], NegativeCache::Allowed, &info)
+            .check_presence(vec![metadata.digest.dupe()], negative_cache, &info)
             .await
         {
             Ok(presence) => match presence.into_iter().next().flatten() {
@@ -375,37 +385,17 @@ impl DownloadFileAction {
         })))
     }
 
-    /// Puts the content at the output path now, unless the path already holds exactly this
-    /// content from an earlier download.
+    /// Puts the content at the output path `path` now, which the caller holds `output_lease` for.
     async fn download(
         &self,
         ctx: &dyn ActionExecutionCtx,
         client: &HttpClient,
         url: &str,
         metadata: Option<&FileMetadata>,
+        path: ProjectRelativePathBuf,
+        output_lease: WriteLease,
     ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {
         let materializer = ctx.materializer();
-
-        let (path, output_lease) = match metadata {
-            Some(metadata) => {
-                let value = ArtifactValue::file(metadata.dupe());
-                let path = self.output_path(ctx, &value)?;
-                match materializer
-                    .hold_or_take(path.clone(), value.dupe())
-                    .await?
-                {
-                    HeldContent::Found(_lease) => {
-                        return Ok((value, ActionExecutionKind::Simple));
-                    }
-                    HeldContent::Missing(lease) => (path, lease),
-                }
-            }
-            None => {
-                let path = ctx.fs().resolve_build(self.output().get_path(), None)?;
-                let lease = materializer.prepare_outputs(vec![path.clone()]).await?;
-                (path, lease)
-            }
-        };
 
         // Whatever is at the path is stale or untracked, and goes before the download writes
         // there. The lease is held until the report of what the download wrote is in.
@@ -601,16 +591,47 @@ impl DownloadFileAction {
             });
         }
 
-        Ok(match &metadata {
-            Some(metadata) => match self.value_from_cas(ctx, metadata).await? {
-                Some(value) => {
-                    self.push_to_asset_api(ctx, metadata).await?;
-                    (value, ActionExecutionKind::Deferred)
-                }
-                None => self.download(ctx, client, url, Some(metadata)).await?,
-            },
-            None => self.download(ctx, client, url, None).await?,
-        })
+        let Some(metadata) = &metadata else {
+            let path = ctx.fs().resolve_build(self.output().get_path(), None)?;
+            let output_lease = ctx
+                .materializer()
+                .prepare_outputs(vec![path.clone()])
+                .await?;
+            return Ok(self
+                .download(ctx, client, url, None, path, output_lease)
+                .await?);
+        };
+        // A stale miss only costs the download that would otherwise have been skipped.
+        if let Some(value) = self
+            .value_from_cas(ctx, metadata, NegativeCache::Allowed)
+            .await?
+        {
+            self.push_to_asset_api(ctx, metadata).await?;
+            return Ok((value, ActionExecutionKind::Deferred));
+        }
+        // The path may hold exactly this content from an earlier download. That is checked before
+        // the Remote Asset API, which can cost the server a transfer of the file.
+        let value = ArtifactValue::file(metadata.dupe());
+        let path = self.output_path(ctx, &value)?;
+        let output_lease = match ctx
+            .materializer()
+            .hold_or_take(path.clone(), value.dupe())
+            .await?
+        {
+            HeldContent::Found(_lease) => return Ok((value, ActionExecutionKind::Simple)),
+            HeldContent::Missing(lease) => lease,
+        };
+        // `execute` already asked the Remote Asset API when `size_bytes` is unset.
+        if self.inner.size_bytes.is_some()
+            && let Some(value) = self
+                .value_from_asset_api(ctx, Some(metadata.digest.size()))
+                .await?
+        {
+            return Ok((value, ActionExecutionKind::Deferred));
+        }
+        Ok(self
+            .download(ctx, client, url, Some(metadata), path, output_lease)
+            .await?)
     }
 
     /// Execute this action for offline builds (e.g. no network).
@@ -678,7 +699,13 @@ impl Action for DownloadFileAction {
             return self.execute_for_offline(ctx).await.map_err(Into::into);
         }
 
-        let (value, execution_kind) = match self.value_from_asset_api(ctx).await? {
+        // Without `size_bytes`, the Remote Asset API is asked first, because it can spare the HEAD
+        // request for the size.
+        let from_asset_api = match self.inner.size_bytes {
+            None => self.value_from_asset_api(ctx, None).await?,
+            Some(_) => None,
+        };
+        let (value, execution_kind) = match from_asset_api {
             Some(value) => (value, ActionExecutionKind::Deferred),
             None => self.value_or_download(ctx).await?,
         };
